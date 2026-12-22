@@ -428,7 +428,7 @@ export async function backupClinicToGoogleSheets(
     {
       method: 'POST',
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data: [
           {
             range: `${quoteSheetName(SHEET_TABS.visits)}!A1`,
@@ -705,4 +705,63 @@ export async function fetchClinicBackupFromGoogleSheets(
   };
 
   return { state, meta };
+}
+
+export function computeClinicFingerprint(state: LocalClinicState): string {
+  const visitsKey = [...state.visits]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((v) =>
+      [
+        v.id,
+        v.visitDate,
+        v.visitTime,
+        v.hn,
+        v.patientName,
+        v.phone,
+        v.coverageType,
+        v.procedures.join('|'),
+        v.diagnosis,
+        v.practitioner,
+        String(v.feeAmount),
+        v.status,
+        v.source,
+        v.hisDepartment,
+        v.notes,
+      ].join('\u001f'),
+    )
+    .join('\u001e');
+
+  const apptsKey = [...state.appointments]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((a) =>
+      [
+        a.id,
+        a.appointmentDate,
+        a.appointmentTime,
+        a.hn,
+        a.patientName,
+        a.phone,
+        a.coverageType,
+        a.procedures.join('|'),
+        a.practitioner,
+        a.status,
+        a.notes,
+        a.linkedVisitId,
+      ].join('\u001f'),
+    )
+    .join('\u001e');
+
+  const closedKey = [...state.closedDates]
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((c) => [c.id, c.date, c.reason].join('\u001f'))
+    .join('\u001e');
+
+  const settingsKey = [
+    state.settings.clinicName,
+    state.settings.defaultPractitioner,
+    state.settings.departmentKeywords.join('|'),
+    state.settings.seededSampleData ? '1' : '0',
+  ].join('\u001f');
+
+  return `${visitsKey}###${apptsKey}###${closedKey}###${settingsKey}`;
 }

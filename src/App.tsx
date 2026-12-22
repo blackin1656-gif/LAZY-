@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   CalendarDays,
@@ -10,6 +10,7 @@ import {
   LayoutTemplate,
   Menu,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Upload,
@@ -60,6 +61,7 @@ import { AppointmentModal, type AppointmentPrefill } from './components/Appointm
 import { PatientTimelineDrawer } from './components/PatientTimelineDrawer';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { GoogleSheetsBackupModal } from './components/GoogleSheetsBackupModal';
+import { useGoogleSheetsSync } from './hooks/useGoogleSheetsSync';
 import { ThemeProvider } from './lib/theme';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
 
@@ -161,26 +163,40 @@ function ClinicWorkspace() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
-  const showToast = (
-    message: string,
-    undo?: { label?: string; action: () => Promise<void> },
-  ) => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    setToast({
-      message,
-      undoLabel: undo ? undo.label ?? 'เลิกทำ' : undefined,
-      onUndo: undo?.action,
-    });
-    toastTimerRef.current = window.setTimeout(
-      () => {
-        setToast(null);
-        toastTimerRef.current = null;
-      },
-      undo ? 6500 : 3400,
-    );
-  };
+  const showToast = useCallback(
+    (message: string, undo?: { label?: string; action: () => Promise<void> }) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({
+        message,
+        undoLabel: undo ? undo.label ?? 'เลิกทำ' : undefined,
+        onUndo: undo?.action,
+      });
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast(null);
+          toastTimerRef.current = null;
+        },
+        undo ? 6500 : 3400,
+      );
+    },
+    [],
+  );
+
+  const applyRemoteClinicState = useCallback((remoteState: LocalClinicState) => {
+    saveLocalClinicState(remoteState);
+    setClinicStore(remoteState);
+  }, []);
+
+  const notifyFromSync = useCallback(
+    (msg: string) => {
+      showToast(msg);
+    },
+    [showToast],
+  );
+
+  const sheetsSync = useGoogleSheetsSync(clinicStore, applyRemoteClinicState, notifyFromSync);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -688,8 +704,14 @@ function ClinicWorkspace() {
               onClick={() => setSheetsModalOpen(true)}
               className="tactile-press w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-[#14532D] dark:text-[#ECFDF5] bg-[var(--bento-mint)]/80 hover:bg-[var(--bento-mint)] rounded-full cursor-pointer transition-colors"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              สำรองข้อมูล Google Sheets
+              {sheetsSync.realtimeEnabled && sheetsSync.syncPhase === 'syncing' ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+              )}
+              {sheetsSync.realtimeEnabled
+                ? 'ซิงค์ Google Sheets อัตโนมัติ'
+                : 'ซิงค์ / สำรอง Google Sheets'}
             </button>
 
             <button
@@ -778,8 +800,14 @@ function ClinicWorkspace() {
                 }}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-[#14532D] dark:text-[#ECFDF5] bg-[var(--bento-mint)]/85 rounded-full"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                สำรองข้อมูล Google Sheets
+                {sheetsSync.realtimeEnabled && sheetsSync.syncPhase === 'syncing' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                {sheetsSync.realtimeEnabled
+                  ? 'ซิงค์ Google Sheets อัตโนมัติ'
+                  : 'ซิงค์ / สำรอง Google Sheets'}
               </button>
               <button
                 type="button"
@@ -1185,12 +1213,8 @@ function ClinicWorkspace() {
       <GoogleSheetsBackupModal
         open={sheetsModalOpen}
         clinicState={clinicStore}
+        sync={sheetsSync}
         onClose={() => setSheetsModalOpen(false)}
-        onRestoreState={(restored) => {
-          saveLocalClinicState(restored);
-          setClinicStore(restored);
-        }}
-        onNotify={(msg) => showToast(msg)}
       />
     </div>
   );
