@@ -8,7 +8,15 @@ import type {
   VisitRecord,
 } from '../types/clinic';
 import { DEFAULT_HIS_KEYWORDS, DEFAULT_TTM_PRACTITIONER } from '../types/clinic';
-import { getTodayISO, shiftDateISO } from './dateUtils';
+import {
+  formatThaiDate,
+  getThaiFiscalYearCE,
+  getThaiFiscalYearRange,
+  getTodayISO,
+  isValidISODate,
+  shiftDateISO,
+  shiftYearsISO,
+} from './dateUtils';
 import {
   clampString,
   FIELD_LIMITS,
@@ -791,3 +799,191 @@ export function loadLocalSampleClinicData(state: LocalClinicState): LocalClinicS
     },
   };
 }
+
+export type RetentionPurgeMode =
+  | 'older_than_3_years'
+  | 'past_fiscal_years'
+  | 'specific_fiscal_year'
+  | 'custom_date_range';
+
+export type FiscalYearCycle = 'thai_gov' | 'calendar';
+
+export interface RetentionPurgeOptions {
+  mode: RetentionPurgeMode;
+  specificFiscalYearCE?: number;
+  fiscalYearCycle?: FiscalYearCycle;
+  customStartDate?: string;
+  customEndDate?: string;
+  includeVisits: boolean;
+  includeAppointments: boolean;
+  includeClosedDates: boolean;
+}
+
+export interface RetentionDateMatcher {
+  matches: (isoDate: string) => boolean;
+  summaryLabel: string;
+  rangeDescription: string;
+}
+
+export interface RetentionPurgeCounts {
+  visits: number;
+  appointments: number;
+  closedDates: number;
+  total: number;
+  remainingTotal: number;
+  summaryLabel: string;
+  rangeDescription: string;
+}
+
+export function collectPastFiscalYearsCE(
+  state: LocalClinicState,
+  todayISO = getTodayISO(),
+): number[] {
+  const currentFyCE = getThaiFiscalYearCE(todayISO) ?? new Date().getFullYear();
+  const years = new Set<number>([currentFyCE - 1, currentFyCE - 2, currentFyCE - 3]);
+
+  const addIfPast = (dateStr: string) => {
+    const fy = getThaiFiscalYearCE(dateStr);
+    if (fy !== null && fy < currentFyCE) {
+      years.add(fy);
+    }
+  };
+
+  for (const v of state.visits) addIfPast(v.visitDate);
+  for (const a of state.appointments) addIfPast(a.appointmentDate);
+  for (const c of state.closedDates) addIfPast(c.date);
+
+  return Array.from(years).sort((a, b) => b - a);
+}
+
+export function getRetentionDateMatcher(
+  options: Pick<
+    RetentionPurgeOptions,
+    'mode' | 'specificFiscalYearCE' | 'fiscalYearCycle' | 'customStartDate' | 'customEndDate'
+  >,
+  todayISO = getTodayISO(),
+): RetentionDateMatcher {
+  const currentFyCE = getThaiFiscalYearCE(todayISO) ?? new Date().getFullYear();
+
+  if (options.mode === 'older_than_3_years') {
+    const cutoffISO = shiftYearsISO(todayISO, -3);
+    return {
+      matches: (isoDate: string) => isValidISODate(isoDate) && isoDate < cutoffISO,
+      summaryLabel: 'ข้อมูลเก่ากว่า 3 ปีย้อนหลัง',
+      rangeDescription: `รายการที่มีวันที่ก่อน ${formatThaiDate(cutoffISO)}`,
+    };
+  }
+
+  if (options.mode === 'past_fiscal_years') {
+    const currentRange = getThaiFiscalYearRange(currentFyCE);
+    const prevFyBE = currentFyCE - 1 + 543;
+    return {
+      matches: (isoDate: string) => isValidISODate(isoDate) && isoDate < currentRange.startISO,
+      summaryLabel: `ปีงบประมาณที่ผ่านมาทั้งหมด (พ.ศ. ${prevFyBE} และก่อนหน้า)`,
+      rangeDescription: `รายการที่มีวันที่ก่อน ${formatThaiDate(currentRange.startISO)} (เก็บข้อมูลปีงบประมาณปัจจุบัน พ.ศ. ${currentRange.fyBE})`,
+    };
+  }
+
+  if (options.mode === 'custom_date_range') {
+    const start = options.customStartDate?.trim() ?? '';
+    const end = options.customEndDate?.trim() ?? '';
+    const validRange = isValidISODate(start) && isValidISODate(end) && start <= end;
+    return {
+      matches: (isoDate: string) =>
+        validRange && isValidISODate(isoDate) && isoDate >= start && isoDate <= end,
+      summaryLabel: 'ช่วงวันที่กำหนดเอง',
+      rangeDescription: validRange
+        ? `ช่วงวันที่ ${formatThaiDate(start)} – ${formatThaiDate(end)}`
+        : 'กรุณาระบุวันเริ่มต้นและวันสิ้นสุดให้ถูกต้อง (วันเริ่มต้นต้องไม่มากกว่าวันสิ้นสุด)',
+    };
+  }
+
+  const rawTargetFyCE = options.specificFiscalYearCE ?? currentFyCE - 1;
+  const targetFyCE =
+    Number.isInteger(rawTargetFyCE) && rawTargetFyCE >= 1900 && rawTargetFyCE <= 2200
+      ? rawTargetFyCE
+      : currentFyCE - 1;
+  const cycle: FiscalYearCycle = options.fiscalYearCycle ?? 'thai_gov';
+
+  if (cycle === 'calendar') {
+    const fyBE = targetFyCE + 543;
+    const startISO = `${targetFyCE}-01-01`;
+    const endISO = `${targetFyCE}-12-31`;
+    return {
+      matches: (isoDate: string) =>
+        isValidISODate(isoDate) && isoDate >= startISO && isoDate <= endISO,
+      summaryLabel: `ปีปฏิทิน พ.ศ. ${fyBE}`,
+      rangeDescription: `ช่วงวันที่ 1 ม.ค. ${fyBE} – 31 ธ.ค. ${fyBE}`,
+    };
+  }
+
+  const targetRange = getThaiFiscalYearRange(targetFyCE);
+  return {
+    matches: (isoDate: string) =>
+      isValidISODate(isoDate) && isoDate >= targetRange.startISO && isoDate <= targetRange.endISO,
+    summaryLabel: `ปีงบประมาณ พ.ศ. ${targetRange.fyBE}`,
+    rangeDescription: `ช่วงวันที่ ${targetRange.rangeLabelThai}`,
+  };
+}
+
+export function countPurgeMatches(
+  state: LocalClinicState,
+  options: RetentionPurgeOptions,
+  todayISO = getTodayISO(),
+): RetentionPurgeCounts {
+  const { matches, summaryLabel, rangeDescription } = getRetentionDateMatcher(options, todayISO);
+
+  const visits = options.includeVisits
+    ? state.visits.filter((v) => matches(v.visitDate)).length
+    : 0;
+  const appointments = options.includeAppointments
+    ? state.appointments.filter((a) => matches(a.appointmentDate)).length
+    : 0;
+  const closedDates = options.includeClosedDates
+    ? state.closedDates.filter((c) => matches(c.date)).length
+    : 0;
+
+  const total = visits + appointments + closedDates;
+  const totalExisting =
+    state.visits.length + state.appointments.length + state.closedDates.length;
+
+  return {
+    visits,
+    appointments,
+    closedDates,
+    total,
+    remainingTotal: Math.max(0, totalExisting - total),
+    summaryLabel,
+    rangeDescription,
+  };
+}
+
+export function purgeLocalClinicData(
+  state: LocalClinicState,
+  options: RetentionPurgeOptions,
+  todayISO = getTodayISO(),
+): { nextState: LocalClinicState; removed: RetentionPurgeCounts } {
+  const { matches } = getRetentionDateMatcher(options, todayISO);
+  const removed = countPurgeMatches(state, options, todayISO);
+
+  const nextVisits = options.includeVisits
+    ? state.visits.filter((v) => !matches(v.visitDate))
+    : state.visits;
+  const nextAppointments = options.includeAppointments
+    ? state.appointments.filter((a) => !matches(a.appointmentDate))
+    : state.appointments;
+  const nextClosedDates = options.includeClosedDates
+    ? state.closedDates.filter((c) => !matches(c.date))
+    : state.closedDates;
+
+  return {
+    removed,
+    nextState: {
+      ...state,
+      visits: nextVisits,
+      appointments: nextAppointments,
+      closedDates: nextClosedDates,
+    },
+  };
+}
+

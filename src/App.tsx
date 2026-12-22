@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  CalendarClock,
   CalendarDays,
   ClipboardList,
   Database,
@@ -39,6 +40,7 @@ import {
   loadLocalSampleClinicData,
   LOCAL_STORAGE_KEY,
   parseLocalClinicBackupJson,
+  purgeLocalClinicData,
   reopenLocalAppointmentDate,
   saveLocalClinicSettings,
   saveLocalClinicState,
@@ -46,8 +48,15 @@ import {
   updateLocalAppointment,
   updateLocalVisit,
   type LocalClinicState,
+  type RetentionPurgeOptions,
 } from './lib/localClinicStore';
-import { formatThaiDate, getTodayISO, shiftDateISO } from './lib/dateUtils';
+import {
+  formatThaiDate,
+  getThaiFiscalYearCE,
+  getThaiFiscalYearRange,
+  getTodayISO,
+  shiftDateISO,
+} from './lib/dateUtils';
 import type { AppointmentInput, VisitInput } from './lib/validation';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
@@ -61,6 +70,7 @@ import { AppointmentModal, type AppointmentPrefill } from './components/Appointm
 import { PatientTimelineDrawer } from './components/PatientTimelineDrawer';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { GoogleSheetsBackupModal } from './components/GoogleSheetsBackupModal';
+import { DataRetentionModal } from './components/DataRetentionModal';
 import { useGoogleSheetsSync } from './hooks/useGoogleSheetsSync';
 import { ThemeProvider } from './lib/theme';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
@@ -140,6 +150,19 @@ function ClinicWorkspace() {
 
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [sheetsModalOpen, setSheetsModalOpen] = useState(false);
+  const [retentionModalOpen, setRetentionModalOpen] = useState(false);
+  const defaultRetentionFyBE = useMemo(() => {
+    const currentFyCE = getThaiFiscalYearCE(getTodayISO()) ?? new Date().getFullYear();
+    return currentFyCE - 1 + 543;
+  }, []);
+  const [retentionTargetFyBEInput, setRetentionTargetFyBEInput] = useState<string>(() =>
+    String(defaultRetentionFyBE),
+  );
+  const parsedRetentionFyBE = useMemo(() => {
+    const num = Number(retentionTargetFyBEInput.trim());
+    if (Number.isInteger(num) && num >= 2500 && num <= 2700) return num;
+    return defaultRetentionFyBE;
+  }, [retentionTargetFyBEInput, defaultRetentionFyBE]);
   const [clinicNameInput, setClinicNameInput] = useState('');
   const [practitionerInput, setPractitionerInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
@@ -588,6 +611,26 @@ function ClinicWorkspace() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'ไม่สามารถอ่านไฟล์สำรองข้อมูลได้');
     }
+  };
+
+  const handleExecutePurge = (options: RetentionPurgeOptions) => {
+    const previousSnapshot = clinicStore;
+    const { nextState, removed } = purgeLocalClinicData(previousSnapshot, options);
+    if (removed.total === 0) {
+      showToast('ไม่พบข้อมูลที่ตรงตามเงื่อนไขสำหรับลบ');
+      return;
+    }
+    saveLocalClinicState(nextState);
+    setClinicStore(nextState);
+    setRetentionModalOpen(false);
+    showToast(`ลบ${removed.summaryLabel} จำนวน ${removed.total} รายการแล้ว`, {
+      label: 'เลิกทำ',
+      action: async () => {
+        saveLocalClinicState(previousSnapshot);
+        setClinicStore(previousSnapshot);
+        showToast('กู้คืนข้อมูลก่อนการลบเรียบร้อยแล้ว');
+      },
+    });
   };
 
   const currentNav = NAV_ITEMS.find((item) => item.key === activeTab) ?? NAV_ITEMS[0];
@@ -1094,9 +1137,9 @@ function ClinicWorkspace() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="clinic-settings-title"
-            className="bg-[var(--surface-card)] border border-[var(--border-hairline)] rounded-2xl w-full max-w-lg overflow-hidden shadow-xl motion-modal-enter"
+            className="bg-[var(--surface-card)] border border-[var(--border-hairline)] rounded-2xl w-full max-w-lg overflow-hidden shadow-xl motion-modal-enter max-h-[90vh] flex flex-col"
           >
-            <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between">
+            <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between shrink-0">
               <h2
                 id="clinic-settings-title"
                 className="font-display text-base font-bold text-[var(--ink-primary)]"
@@ -1112,7 +1155,7 @@ function ClinicWorkspace() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleSaveClinicSettingsModal} className="p-6 space-y-5">
+            <form onSubmit={handleSaveClinicSettingsModal} className="p-6 space-y-5 overflow-y-auto">
               <div>
                 <label className="block text-xs font-medium text-[var(--ink-muted)] mb-1.5">
                   ชื่อคลินิก / หน่วยงาน (แสดงบนหัวรายงาน)
@@ -1189,6 +1232,49 @@ function ClinicWorkspace() {
                   />
                 </div>
               </div>
+
+              <div className="p-3.5 rounded-2xl bg-rose-50/60 dark:bg-rose-950/25 border border-rose-200/80 dark:border-rose-900/60 space-y-2.5">
+                <p className="text-xs font-semibold text-[var(--ink-primary)]">
+                  จัดการข้อมูลเก่า / ล้างข้อมูลตามปีงบประมาณ
+                </p>
+                <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+                  กำหนดปีงบประมาณ พ.ศ. ที่ต้องการลบ หรือเลือกแบบเก่ากว่า 3 ปีย้อนหลัง (รอบปีงบประมาณ: {getThaiFiscalYearRange(parsedRetentionFyBE - 543).rangeLabelThai})
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <div className="inline-flex items-center rounded-full bg-[var(--surface-card)] border border-rose-200 dark:border-rose-800 px-3 py-1 gap-1.5">
+                    <label
+                      htmlFor="settings-fiscal-year-be"
+                      className="text-[11px] font-semibold text-[var(--ink-muted)] whitespace-nowrap"
+                    >
+                      ปีงบประมาณ พ.ศ.
+                    </label>
+                    <input
+                      id="settings-fiscal-year-be"
+                      type="number"
+                      inputMode="numeric"
+                      min={2500}
+                      max={2700}
+                      step={1}
+                      value={retentionTargetFyBEInput}
+                      onChange={(e) => setRetentionTargetFyBEInput(e.target.value)}
+                      className="w-16 text-xs font-extrabold text-[var(--ink-primary)] bg-transparent focus:outline-none text-center tabular-nums"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetentionTargetFyBEInput(String(parsedRetentionFyBE));
+                      setSettingsModalOpen(false);
+                      setRetentionModalOpen(true);
+                    }}
+                    className="tactile-press inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-rose-700 dark:text-rose-200 bg-[var(--surface-card)] border border-rose-200 dark:border-rose-800 hover:border-rose-400 rounded-full cursor-pointer"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    ลบข้อมูลปีงบประมาณ พ.ศ. {parsedRetentionFyBE} / 3 ปีย้อนหลัง
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-[var(--border-hairline)]">
                 <button
                   type="button"
@@ -1215,6 +1301,17 @@ function ClinicWorkspace() {
         clinicState={clinicStore}
         sync={sheetsSync}
         onClose={() => setSheetsModalOpen(false)}
+      />
+
+      <DataRetentionModal
+        open={retentionModalOpen}
+        clinicState={clinicStore}
+        realtimeSyncEnabled={sheetsSync.realtimeEnabled}
+        initialMode="specific_fiscal_year"
+        initialFiscalYearBE={parsedRetentionFyBE}
+        onDownloadBackup={handleDownloadBackup}
+        onExecutePurge={handleExecutePurge}
+        onClose={() => setRetentionModalOpen(false)}
       />
     </div>
   );

@@ -132,3 +132,53 @@ export function formatCurrencyTHB(amount: number): string {
     maximumFractionDigits: 2,
   }).format(amount);
 }
+
+export function isValidISODate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+export function shiftYearsISO(isoDate: string, deltaYears: number): string {
+  const base = isValidISODate(isoDate) ? isoDate : getTodayISO();
+  const [y, m, d] = base.split('-').map(Number);
+  const targetYear = y + deltaYears;
+  const maxDayInMonth = new Date(targetYear, m, 0).getDate();
+  const clampedDay = Math.min(d, maxDayInMonth);
+  return `${targetYear}-${String(m).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+/**
+ * Thai government fiscal year runs from 1 October (CE - 1) to 30 September (CE).
+ * Returns the CE year corresponding to the fiscal year (e.g. 2026-10-01 -> 2027, i.e., พ.ศ. 2570).
+ */
+export function getThaiFiscalYearCE(isoDate: string): number | null {
+  if (!isValidISODate(isoDate)) return null;
+  const [y, m] = isoDate.split('-').map(Number);
+  return m >= 10 ? y + 1 : y;
+}
+
+export interface ThaiFiscalYearRange {
+  fyCE: number;
+  fyBE: number;
+  startISO: string;
+  endISO: string;
+  rangeLabelThai: string;
+}
+
+export function getThaiFiscalYearRange(fyCE: number): ThaiFiscalYearRange {
+  const startYearCE = fyCE - 1;
+  const fyBE = fyCE + 543;
+  const startISO = `${startYearCE}-10-01`;
+  const endISO = `${fyCE}-09-30`;
+  return {
+    fyCE,
+    fyBE,
+    startISO,
+    endISO,
+    rangeLabelThai: `1 ต.ค. ${startYearCE + 543} – 30 ก.ย. ${fyBE}`,
+  };
+}
+
