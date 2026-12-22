@@ -1,0 +1,409 @@
+{
+  "entities": {
+    "Visit": {
+      "title": "Visit",
+      "description": "Daily Thai Traditional Medicine clinic patient visit record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated clinic staff user ID who owns this clinical record."
+        },
+        "hn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Hospital Number (HN) identifying the patient."
+        },
+        "patientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full name of the patient."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 25,
+          "description": "Patient contact phone number."
+        },
+        "visitDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Visit date in YYYY-MM-DD format."
+        },
+        "visitTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$",
+          "description": "Visit time in HH:mm format."
+        },
+        "coverageType": {
+          "type": "string",
+          "enum": ["UC", "SSS", "CSMBS", "LGO", "SELF_PAY", "OTHER"],
+          "description": "Patient healthcare entitlement / coverage scheme."
+        },
+        "procedures": {
+          "type": "array",
+          "description": "Bounded list (1-10) of standard or custom Thai Traditional Medicine procedures (max 80 chars each)."
+        },
+        "diagnosis": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Chief complaint or ICD-10-TM diagnosis description."
+        },
+        "practitioner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Attending Thai Traditional Medicine practitioner name."
+        },
+        "feeAmount": {
+          "type": "number",
+          "description": "Total service fee in THB (0 to 1,000,000)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "in_progress", "completed", "cancelled"],
+          "description": "Current workflow status of the visit."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "his_import", "appointment"],
+          "description": "Origin of the visit record."
+        },
+        "hisDepartment": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100,
+          "description": "Original HIS/OPD department name if imported from general patient system."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Additional clinical notes or treatment precautions."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "hn",
+        "patientName",
+        "phone",
+        "visitDate",
+        "visitTime",
+        "coverageType",
+        "procedures",
+        "diagnosis",
+        "practitioner",
+        "feeAmount",
+        "status",
+        "source",
+        "hisDepartment",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Scheduled Thai Traditional Medicine clinic appointment with editable date, time, and contact info.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated clinic staff user ID who owns this appointment."
+        },
+        "hn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Hospital Number (HN) of the scheduled patient."
+        },
+        "patientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full name of the patient."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 25,
+          "description": "Patient phone number for appointment reminders."
+        },
+        "appointmentDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Appointment date in YYYY-MM-DD format."
+        },
+        "appointmentTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$",
+          "description": "Appointment time in HH:mm format."
+        },
+        "coverageType": {
+          "type": "string",
+          "enum": ["UC", "SSS", "CSMBS", "LGO", "SELF_PAY", "OTHER"],
+          "description": "Expected healthcare coverage type."
+        },
+        "procedures": {
+          "type": "array",
+          "description": "Bounded list (1-10) of scheduled procedure codes."
+        },
+        "practitioner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Assigned practitioner name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "confirmed", "arrived", "missed", "cancelled"],
+          "description": "Appointment attendance status."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Appointment notes or follow-up instructions."
+        },
+        "linkedVisitId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Optional visit document ID created when the patient arrives."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "hn",
+        "patientName",
+        "phone",
+        "appointmentDate",
+        "appointmentTime",
+        "coverageType",
+        "procedures",
+        "practitioner",
+        "status",
+        "notes",
+        "linkedVisitId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HisImportLog": {
+      "title": "HisImportLog",
+      "description": "Summary log of patient imports pulled and filtered from a general hospital OPD/HIS system.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner staff UID."
+        },
+        "sourceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150,
+          "description": "File name or HIS queue source identifier."
+        },
+        "totalRows": {
+          "type": "number",
+          "description": "Total OPD records inspected in the source batch."
+        },
+        "ttmMatchedRows": {
+          "type": "number",
+          "description": "Number of records matched to Thai Traditional Medicine."
+        },
+        "importedCount": {
+          "type": "number",
+          "description": "Number of records newly imported into visits."
+        },
+        "skippedDuplicates": {
+          "type": "number",
+          "description": "Number of duplicate records skipped."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of import."
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceName",
+        "totalRows",
+        "ttmMatchedRows",
+        "importedCount",
+        "skippedDuplicates",
+        "createdAt"
+      ]
+    },
+    "ClinicSettings": {
+      "title": "ClinicSettings",
+      "description": "Per-staff clinic configuration and HIS Thai Traditional Medicine filter keywords.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner staff UID matching document ID."
+        },
+        "clinicName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the Thai Traditional Medicine clinic."
+        },
+        "defaultPractitioner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Default practitioner name pre-filled in forms."
+        },
+        "departmentKeywords": {
+          "type": "array",
+          "description": "Bounded list (1-20) of department keywords used to filter TTM patients from general OPD data."
+        },
+        "seededSampleData": {
+          "type": "boolean",
+          "description": "Sentinel flag indicating whether sample clinic data has been loaded."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "clinicName",
+        "defaultPractitioner",
+        "departmentKeywords",
+        "seededSampleData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClosedAppointmentDate": {
+      "title": "ClosedAppointmentDate",
+      "description": "Specific calendar date on which the clinic has closed appointment booking.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated clinic staff user ID who owns this closed date entry."
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Closed appointment date in YYYY-MM-DD format."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Optional reason why appointments are closed on this date."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "date",
+        "reason",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/visits/{visitId}": {
+      "schema": {
+        "$ref": "#/entities/Visit"
+      },
+      "description": "Daily patient visit records isolated by authenticated staff ownerId."
+    },
+    "/appointments/{appointmentId}": {
+      "schema": {
+        "$ref": "#/entities/Appointment"
+      },
+      "description": "Patient appointment schedule records isolated by authenticated staff ownerId."
+    },
+    "/hisImportLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/HisImportLog"
+      },
+      "description": "Audit logs of HIS/OPD batch imports isolated by authenticated staff ownerId."
+    },
+    "/clinicSettings/{userId}": {
+      "schema": {
+        "$ref": "#/entities/ClinicSettings"
+      },
+      "description": "Clinic profile and HIS filter configuration keyed by authenticated staff userId."
+    },
+    "/closedAppointmentDates/{closedDateId}": {
+      "schema": {
+        "$ref": "#/entities/ClosedAppointmentDate"
+      },
+      "description": "Closed clinic appointment dates isolated by authenticated staff ownerId."
+    }
+  }
+}
