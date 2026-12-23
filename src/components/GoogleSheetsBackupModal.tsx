@@ -1,20 +1,31 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudDownload,
   CloudUpload,
+  Code2,
+  Copy,
   ExternalLink,
   FileSpreadsheet,
   Link2,
-  LogOut,
-  PlusCircle,
   Radio,
   RefreshCw,
+  Share2,
   ShieldCheck,
+  Smartphone,
+  Unlink,
   X,
 } from 'lucide-react';
 import type { LocalClinicState } from '../lib/localClinicStore';
-import { extractSpreadsheetId } from '../lib/googleSheetsBackup';
+import {
+  buildDeviceShareSyncUrl,
+  GOOGLE_APPS_SCRIPT_TEMPLATE,
+  isGoogleSheetEditUrl,
+  normalizeWebAppUrl,
+} from '../lib/googleSheetsBackup';
 import type { GoogleSheetsSyncController } from '../hooks/useGoogleSheetsSync';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -35,14 +46,43 @@ function formatThaiTimestamp(iso?: string): string {
   });
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function GoogleSheetsBackupModal({
   open,
   clinicState,
   sync,
   onClose,
 }: GoogleSheetsBackupModalProps) {
-  const [sheetInput, setSheetInput] = useState(() => sync.linkedMeta?.spreadsheetUrl || '');
+  const [webAppInput, setWebAppInput] = useState(() => sync.linkedMeta?.webAppUrl || '');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
+  const [showSetupDrawer, setShowSetupDrawer] = useState(false);
+  const [showCodePreview, setShowCodePreview] = useState(false);
 
   const [pendingDialog, setPendingDialog] = useState<{
     title: string;
@@ -57,90 +97,139 @@ export function GoogleSheetsBackupModal({
     if (open) {
       setLocalError(null);
       sync.clearError();
-      if (sync.linkedMeta?.spreadsheetUrl && !sheetInput) {
-        setSheetInput(sync.linkedMeta.spreadsheetUrl);
-      }
+      setWebAppInput(sync.linkedMeta?.webAppUrl || '');
+      setShowSetupDrawer(!sync.isConnected);
     }
-  }, [open, sync.linkedMeta?.spreadsheetUrl]);
-
-  useEffect(() => {
-    if (sync.linkedMeta?.spreadsheetUrl) {
-      setSheetInput(sync.linkedMeta.spreadsheetUrl);
-    }
-  }, [sync.linkedMeta?.spreadsheetUrl]);
+  }, [open, sync.isConnected, sync.linkedMeta?.webAppUrl]);
 
   if (!open) return null;
 
-  const parsedInputId = extractSpreadsheetId(sheetInput);
-  const effectiveTargetId = parsedInputId || sync.linkedMeta?.spreadsheetId || '';
-  const isBusy = sync.syncPhase === 'syncing' || sync.connecting;
+  const isBusy = sync.syncPhase === 'syncing';
   const displayError = localError || sync.lastError;
+  const trimmedInput = webAppInput.trim();
+  const inputIsSheetUrl = isGoogleSheetEditUrl(trimmedInput);
+  const normalizedInput = normalizeWebAppUrl(trimmedInput);
+  const effectiveTargetUrl = normalizedInput || sync.linkedMeta?.webAppUrl || '';
+  const hasLocalData =
+    clinicState.visits.length > 0 ||
+    clinicState.appointments.length > 0 ||
+    clinicState.closedDates.length > 0;
 
   const countsText = `ผู้รับบริการ ${clinicState.visits.length} รายการ, นัดหมาย ${clinicState.appointments.length} รายการ และวันปิดรับนัด ${clinicState.closedDates.length} วัน`;
 
-  const handleToggleRealtime = () => {
+  const handleCopyScript = async () => {
+    const ok = await copyTextSafe(GOOGLE_APPS_SCRIPT_TEMPLATE);
+    if (ok) {
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2600);
+    } else {
+      setShowCodePreview(true);
+      setLocalError('เบราว์เซอร์ไม่อนุญาตให้คัดลอกอัตโนมัติ กรุณาคัดลอกจากกล่องโค้ดด้านล่าง');
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!sync.linkedMeta?.webAppUrl) return;
+    const shareUrl = buildDeviceShareSyncUrl(sync.linkedMeta.webAppUrl);
+    const ok = await copyTextSafe(shareUrl);
+    if (ok) {
+      setCopiedShareLink(true);
+      window.setTimeout(() => setCopiedShareLink(false), 2600);
+    } else {
+      setLocalError('ไม่สามารถคัดลอกลิงก์อัตโนมัติได้ กรุณาคัดลอก Web App URL ไปวางในเครื่องที่ 2');
+    }
+  };
+
+  const handleConnectMerge = async () => {
     setLocalError(null);
-    if (sync.realtimeEnabled) {
-      sync.disableRealtimeSync();
+    if (!trimmedInput) {
+      setLocalError('กรุณาวางลิงก์ Web app URL จาก Google Apps Script ก่อนกดเชื่อมต่อ');
+      return;
+    }
+    const meta = await sync.connectWebApp(trimmedInput, 'merge');
+    if (meta) {
+      setWebAppInput(meta.webAppUrl);
+      setShowSetupDrawer(false);
+    }
+  };
+
+  const handleConnectPullOnly = async () => {
+    setLocalError(null);
+    if (!trimmedInput) {
+      setLocalError('กรุณาวางลิงก์ Web app URL จาก Google Apps Script ก่อนกดดึงข้อมูล');
+      return;
+    }
+    if (!normalizeWebAppUrl(trimmedInput)) {
+      await sync.connectWebApp(trimmedInput, 'pull_only');
       return;
     }
 
-    setPendingDialog({
-      title: effectiveTargetId
-        ? 'ยืนยันเปิดซิงค์แบบเรียลไทม์กับ Google Sheet นี้?'
-        : 'ยืนยันสร้างไฟล์และเปิดซิงค์แบบเรียลไทม์?',
-      description: effectiveTargetId
-        ? `เมื่อเปิดซิงค์แบบเรียลไทม์ ระบบจะอัปเดตข้อมูลล่าสุด (${countsText}) ขึ้น Google Sheet นี้โดยอัตโนมัติทุกครั้งที่มีการเพิ่ม/แก้ไขข้อมูล (ภายใน 2 วินาที) และตรวจสอบการอัปเดตจากเครื่องอื่นทุก 20 วินาที`
-        : `ระบบจะสร้างไฟล์ Google Sheet สำรองใหม่พร้อมข้อมูลปัจจุบัน (${countsText}) จากนั้นจะซิงค์ข้อมูลอัตโนมัติทุกครั้งที่มีการเพิ่ม/แก้ไขข้อมูล และตรวจสอบการเปลี่ยนแปลงทุก 20 วินาที`,
-      confirmLabel: 'ยืนยันเปิดซิงค์เรียลไทม์',
-      tone: 'warning',
-      onConfirm: async () => {
-        await sync.enableRealtimeSync(effectiveTargetId || undefined);
-      },
-    });
-  };
+    if (!hasLocalData) {
+      const meta = await sync.connectWebApp(trimmedInput, 'pull_only');
+      if (meta) {
+        setWebAppInput(meta.webAppUrl);
+        setShowSetupDrawer(false);
+      }
+      return;
+    }
 
-  const requestManualBackup = (createNew: boolean) => {
-    setLocalError(null);
-    const targetId = createNew ? '' : effectiveTargetId;
+    const preview = await sync.fetchRemotePreview(trimmedInput);
+    if (!preview) return;
 
     setPendingDialog({
-      title: targetId
-        ? 'ยืนยันการอัปเดตข้อมูลทับใน Google Sheet เดิม?'
-        : 'ยืนยันการสร้าง Google Sheet สำรองข้อมูลใหม่?',
-      description: targetId
-        ? `ระบบจะเขียนทับข้อมูลใน 4 แท็บ (ทะเบียนผู้รับบริการ, ตารางนัดหมาย, วันปิดรับนัด, ข้อมูลคลินิก) ของไฟล์ที่เชื่อมต่ออยู่ด้วยข้อมูลล่าสุด (${countsText})`
-        : `ระบบจะสร้างไฟล์ Google Sheet ใหม่ในบัญชี Google ของคุณ และบันทึกข้อมูลคลินิกทั้งหมด (${countsText})`,
-      confirmLabel: targetId ? 'ยืนยันอัปเดตลง Google Sheet' : 'ยืนยันสร้างไฟล์สำรองใหม่',
-      tone: 'warning',
+      title: `ยืนยันดึงข้อมูลจาก "${preview.meta.spreadsheetTitle || 'Google Sheet'}" มาแทนเครื่องนี้?`,
+      description: `พบข้อมูลใน Google Sheet: ผู้รับบริการ ${preview.state.visits.length} รายการ, นัดหมาย ${preview.state.appointments.length} รายการ และวันปิดรับนัด ${preview.state.closedDates.length} วัน (หากต้องการเก็บข้อมูลเครื่องนี้ไว้ด้วย แนะนำให้กดปุ่ม "เชื่อมต่อ & ซิงค์ผสานข้อมูล 2 เครื่อง" แทน)`,
+      confirmLabel: 'ยืนยันดึงข้อมูลมาทับเครื่องนี้',
+      tone: 'danger',
       onConfirm: async () => {
-        const meta = await sync.manualBackup(createNew, targetId || undefined);
-        if (meta?.spreadsheetUrl) {
-          setSheetInput(meta.spreadsheetUrl);
-        }
+        sync.applyRestoredState(
+          preview.state,
+          { ...preview.meta, realtimeEnabled: true },
+          preview.tombstones,
+        );
+        setWebAppInput(preview.meta.webAppUrl);
+        setShowSetupDrawer(false);
       },
     });
   };
 
   const handlePrepareRestore = async () => {
     setLocalError(null);
-    if (!effectiveTargetId) {
-      setLocalError('กรุณาวางลิงก์หรือรหัสไฟล์ Google Sheet ที่ต้องการดึงข้อมูล');
+    if (!effectiveTargetUrl) {
+      setLocalError('กรุณาวางลิงก์ Web app URL ของ Google Sheet ที่ต้องการดึงข้อมูล');
       return;
     }
 
-    const preview = await sync.fetchRemotePreview(effectiveTargetId);
+    const preview = await sync.fetchRemotePreview(effectiveTargetUrl);
     if (!preview) return;
 
     setPendingDialog({
-      title: `ยืนยันการกู้คืนข้อมูลจาก "${preview.meta.spreadsheetTitle}"?`,
-      description: `พบข้อมูลใน Google Sheet: ผู้รับบริการ ${preview.state.visits.length} รายการ, นัดหมาย ${preview.state.appointments.length} รายการ และวันปิดรับนัด ${preview.state.closedDates.length} วัน การกู้คืนจะแทนที่ข้อมูลปัจจุบันบนเครื่องนี้`,
+      title: `ยืนยันดึงข้อมูลจาก "${preview.meta.spreadsheetTitle || 'Google Sheet'}" มาทับเครื่องนี้?`,
+      description: `พบข้อมูลใน Google Sheet: ผู้รับบริการ ${preview.state.visits.length} รายการ, นัดหมาย ${preview.state.appointments.length} รายการ และวันปิดรับนัด ${preview.state.closedDates.length} วัน ข้อมูลปัจจุบันบนเครื่องนี้จะถูกแทนที่ทันที`,
       confirmLabel: 'ยืนยันกู้คืนข้อมูล',
       tone: 'danger',
       onConfirm: async () => {
-        sync.applyRestoredState(preview.state, preview.meta);
-        setSheetInput(preview.meta.spreadsheetUrl);
+        sync.applyRestoredState(preview.state, preview.meta, preview.tombstones);
+        setWebAppInput(preview.meta.webAppUrl);
         onClose();
+      },
+    });
+  };
+
+  const handleRequestForceOverwrite = () => {
+    setLocalError(null);
+    if (!effectiveTargetUrl) {
+      setLocalError('กรุณาวางลิงก์ Web app URL ก่อนบันทึกข้อมูลลง Google Sheet');
+      return;
+    }
+
+    setPendingDialog({
+      title: 'ยืนยันเขียนทับ Google Sheet ด้วยข้อมูลเครื่องนี้ทั้งหมด?',
+      description: `ระบบจะล้างและเขียนทับข้อมูลทั้ง 4 แท็บใน Google Sheet ด้วยข้อมูลปัจจุบันบนเครื่องนี้ (${countsText}) การทำงานนี้จะแทนที่ข้อมูลเดิมใน Sheet ที่อาจมาจากเครื่องอื่น`,
+      confirmLabel: 'ยืนยันเขียนทับ Google Sheet',
+      tone: 'warning',
+      onConfirm: async () => {
+        await sync.forceOverwriteSheet(effectiveTargetUrl);
       },
     });
   };
@@ -159,7 +248,7 @@ export function GoogleSheetsBackupModal({
           role="dialog"
           aria-modal="true"
           aria-labelledby="gsheets-backup-title"
-          className="bg-[var(--surface-card)] border border-[var(--border-hairline)] rounded-[26px] w-full max-w-xl overflow-hidden shadow-2xl motion-modal-enter max-h-[90vh] flex flex-col"
+          className="bg-[var(--surface-card)] border border-[var(--border-hairline)] rounded-[26px] w-full max-w-2xl overflow-hidden shadow-2xl motion-modal-enter max-h-[92vh] flex flex-col"
         >
           {/* Header */}
           <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3">
@@ -172,10 +261,10 @@ export function GoogleSheetsBackupModal({
                   id="gsheets-backup-title"
                   className="font-display text-base font-extrabold text-[var(--ink-primary)] truncate"
                 >
-                  ซิงค์ & สำรองข้อมูล Google Sheets
+                  ซิงค์ Google Sheets หลายเครื่องพร้อมกัน
                 </h2>
                 <p className="text-xs text-[var(--ink-subtle)] truncate">
-                  รองรับทั้งซิงค์อัตโนมัติแบบเรียลไทม์และการสำรอง/กู้คืนด้วยตนเอง
+                  เชื่อมผ่าน Apps Script Web App — ไม่ต้องลงชื่อเข้าสู่ระบบ Google บนทุกเครื่อง
                 </p>
               </div>
             </div>
@@ -212,87 +301,48 @@ export function GoogleSheetsBackupModal({
               </div>
             </div>
 
-            {/* Connection Section */}
-            {!sync.isConnected ? (
-              <div className="rounded-[22px] border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-5 space-y-4">
-                <div className="space-y-1.5">
-                  <p className="text-sm font-bold text-[var(--ink-primary)]">
-                    เชื่อมต่อ Google เพื่อเปิดใช้งานซิงค์ & สำรองข้อมูล
-                  </p>
-                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                    การใช้งานคลินิกประจำวันยังคงเปิดใช้ได้ทันทีโดยไม่ต้องล็อกอิน การเชื่อมต่อด้านล่างใช้เฉพาะตอนที่คุณต้องการซิงค์แบบเรียลไทม์ หรือสำรอง/กู้คืนข้อมูลกับ Google Sheets เท่านั้น
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => void sync.connect()}
-                    disabled={sync.connecting}
-                    className="tactile-press inline-flex items-center gap-3 px-5 h-11 rounded-full bg-white text-[#1f1f1f] border border-[#dadce0] hover:bg-[#f8faff] shadow-xs text-sm font-semibold cursor-pointer disabled:opacity-60"
-                  >
-                    <svg
-                      version="1.1"
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 48 48"
-                      className="w-5 h-5 shrink-0"
-                      aria-hidden="true"
-                    >
-                      <path
-                        fill="#EA4335"
-                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                      />
-                      <path
-                        fill="#4285F4"
-                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                      />
-                      <path
-                        fill="#34A853"
-                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                      />
-                    </svg>
-                    <span>
-                      {sync.connecting ? 'กำลังเชื่อมต่อ Google...' : 'Sign in with Google'}
-                    </span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2 text-[11px] text-[var(--ink-subtle)]">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>ขอสิทธิ์เฉพาะ Google Sheets และถามยืนยันก่อนเปิดซิงค์หรือเขียนข้อมูลทุกครั้ง</span>
-                </div>
-              </div>
-            ) : (
+            {/* Connected State */}
+            {sync.isConnected && sync.linkedMeta && (
               <div className="space-y-4">
-                {/* Connected Account Pill */}
-                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 flex items-center justify-between gap-3">
+                {/* Connected Sheet Status */}
+                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/75 dark:bg-emerald-950/30 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                     <div className="min-w-0">
-                      <p className="text-xs font-bold text-[var(--ink-primary)] truncate">
-                        เชื่อมต่อแล้ว:{' '}
-                        {sync.googleUser?.email || sync.googleUser?.displayName || 'บัญชี Google'}
+                      <p className="text-xs sm:text-sm font-bold text-[var(--ink-primary)] truncate">
+                        เชื่อมต่อแล้ว: {sync.linkedMeta.spreadsheetTitle || 'Google Sheet คลินิก'}
                       </p>
                       <p className="text-[11px] text-[var(--ink-muted)] truncate">
-                        ซิงค์ล่าสุด: {formatThaiTimestamp(sync.linkedMeta?.lastBackupAt)}
+                        ซิงค์ล่าสุด: {formatThaiTimestamp(sync.linkedMeta.lastSyncedAt)}
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void sync.disconnect()}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11px] font-semibold text-[var(--ink-muted)] hover:text-rose-700 bg-[var(--surface-card)] border border-[var(--border-hairline)] cursor-pointer shrink-0"
-                  >
-                    <LogOut className="w-3 h-3" />
-                    ตัดการเชื่อมต่อ
-                  </button>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {sync.linkedMeta.spreadsheetUrl && (
+                      <a
+                        href={sync.linkedMeta.spreadsheetUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="tactile-press inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11px] font-semibold text-[var(--ink-primary)] bg-[var(--surface-card)] border border-[var(--border-hairline)] hover:border-[var(--accent)]"
+                      >
+                        <ExternalLink className="w-3 h-3 text-[var(--accent)]" />
+                        เปิด Sheet
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => sync.disconnect()}
+                      disabled={isBusy}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-[11px] font-semibold text-[var(--ink-muted)] hover:text-rose-700 bg-[var(--surface-card)] border border-[var(--border-hairline)] cursor-pointer disabled:opacity-50"
+                    >
+                      <Unlink className="w-3 h-3" />
+                      ตัดการเชื่อมต่อ
+                    </button>
+                  </div>
                 </div>
 
-                {/* Real-time Sync Toggle Card */}
+                {/* Real-time Multi-Device Sync Card */}
                 <div
                   className={`rounded-[22px] border p-4 space-y-3 transition-colors ${
                     sync.realtimeEnabled
@@ -313,10 +363,10 @@ export function GoogleSheetsBackupModal({
                       </div>
                       <div className="min-w-0">
                         <p className="text-xs sm:text-sm font-extrabold text-[var(--ink-primary)]">
-                          ซิงค์อัตโนมัติแบบเรียลไทม์ (Real-time Sync)
+                          ซิงค์อัตโนมัติหลายเครื่องแบบเรียลไทม์
                         </p>
                         <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed mt-0.5">
-                          ส่งข้อมูลขึ้น Google Sheets อัตโนมัติภายใน 2 วินาทีหลังแก้ไข และดึงข้อมูลอัปเดตจากเครื่องอื่นทุก 20 วินาที
+                          ผสานข้อมูล 2 เครื่องขึ้นไปอัตโนมัติทุก 6 วินาที พร้อมระบบล็อกคิวกันเขียนทับกัน และไม่ต้องล็อกอิน Google
                         </p>
                       </div>
                     </div>
@@ -327,7 +377,7 @@ export function GoogleSheetsBackupModal({
                       aria-checked={sync.realtimeEnabled}
                       aria-label="เปิดหรือปิดซิงค์อัตโนมัติแบบเรียลไทม์"
                       disabled={isBusy}
-                      onClick={handleToggleRealtime}
+                      onClick={() => sync.setRealtimeEnabled(!sync.realtimeEnabled)}
                       className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-60 ${
                         sync.realtimeEnabled
                           ? 'bg-emerald-600'
@@ -342,120 +392,279 @@ export function GoogleSheetsBackupModal({
                     </button>
                   </div>
 
-                  {sync.realtimeEnabled && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-emerald-600/15">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
-                        {sync.syncPhase === 'syncing' ? (
-                          <>
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                            กำลังซิงค์ข้อมูลกับ Google Sheets...
-                          </>
-                        ) : (
-                          <>
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            เปิดซิงค์อัตโนมัติอยู่ — ทำงานต่อเนื่องแม้ปิดหน้าต่างนี้
-                          </>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void sync.syncNow()}
-                        className="tactile-press inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--surface-card)] border border-[var(--border-hairline)] text-[11px] font-bold text-[var(--ink-primary)] hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 text-[var(--accent)] ${
-                            sync.syncPhase === 'syncing' ? 'animate-spin' : ''
-                          }`}
-                        />
-                        ซิงค์ทันที
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-black/8 dark:border-white/10">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                      {sync.syncPhase === 'syncing' ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          กำลังผสานข้อมูลกับ Google Sheets...
+                        </>
+                      ) : sync.realtimeEnabled ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          พร้อมซิงค์ 2+ เครื่องต่อเนื่องแม้รีเฟรชหน้าเว็บ
+                        </>
+                      ) : (
+                        <span className="text-[var(--ink-muted)]">
+                          พักการซิงค์อัตโนมัติชั่วคราว (กดปุ่มขวาเพื่อซิงค์เองได้)
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void sync.syncNow()}
+                      className="tactile-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--surface-card)] border border-[var(--border-hairline)] text-[11px] font-bold text-[var(--ink-primary)] hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 text-[var(--accent)] ${
+                          sync.syncPhase === 'syncing' ? 'animate-spin' : ''
+                        }`}
+                      />
+                      ซิงค์ตอนนี้
+                    </button>
+                  </div>
                 </div>
 
-                {/* Linked Spreadsheet Input */}
-                <div className="space-y-2">
-                  <label className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
-                    <Link2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-                    ลิงก์หรือรหัสไฟล์ Google Sheet เป้าหมาย (เว้นว่างเพื่อสร้างไฟล์ใหม่)
-                  </label>
-                  <div className="flex items-center gap-2">
+                {/* 1-Click Share to Device 2 Card */}
+                <div className="rounded-[22px] border border-[var(--accent)]/25 bg-[var(--bento-lavender-soft)]/75 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-[var(--accent)] text-white flex items-center justify-center shrink-0 mt-0.5">
+                      <Smartphone className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs sm:text-sm font-extrabold text-[var(--ink-primary)]">
+                        เชื่อมต่อเครื่องที่ 2 / มือถือ / แท็บเล็ตใน 1 คลิก
+                      </p>
+                      <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed mt-0.5">
+                        คัดลอกลิงก์ด้านล่างส่งให้เครื่องที่ 2 (เช่น ทาง LINE) เมื่อเปิดลิงก์ ระบบจะเชื่อมต่อ Google Sheet เดียวกันและซิงค์พร้อมกันทันทีโดยไม่ต้องตั้งค่าใหม่หรือล็อกอิน Google
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyShareLink()}
+                      className="bento-pill-primary inline-flex items-center justify-center gap-2 px-4 h-10 text-xs font-bold cursor-pointer flex-1 sm:flex-none"
+                    >
+                      {copiedShareLink ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          คัดลอกลิงก์เชื่อมต่อเครื่องที่ 2 แล้ว!
+                        </>
+                      ) : (
+                        <>
+                          <Share2 className="w-4 h-4" />
+                          คัดลอกลิงก์เชื่อมต่อเครื่องที่ 2
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Manual Restore / Overwrite Actions */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handlePrepareRestore()}
+                    className="tactile-press inline-flex items-center justify-center gap-2 px-4 h-10 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--border-subtle)] border border-[var(--border-hairline)] text-xs font-bold text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudDownload className="w-4 h-4 text-[var(--accent)]" />
+                    <span>ดึงจาก Sheet มาทับเครื่องนี้</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleRequestForceOverwrite}
+                    className="tactile-press inline-flex items-center justify-center gap-2 px-4 h-10 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--border-subtle)] border border-[var(--border-hairline)] text-xs font-bold text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudUpload className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                    <span>เขียนทับ Sheet ด้วยเครื่องนี้</span>
+                  </button>
+                </div>
+
+                {/* Toggle to edit Web App URL or view setup guide */}
+                <button
+                  type="button"
+                  onClick={() => setShowSetupDrawer((prev) => !prev)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-semibold text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer transition-colors"
+                >
+                  {showSetupDrawer ? (
+                    <>
+                      <ChevronUp className="w-4 h-4" />
+                      ซ่อนวิธีตั้งค่าและช่องเปลี่ยนลิงก์ Web App
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-4 h-4" />
+                      เปลี่ยนลิงก์ Web App หรือดูวิธีตั้งค่า Apps Script
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {/* Setup & Connect Section (always open when disconnected, collapsible when connected) */}
+            {(!sync.isConnected || showSetupDrawer) && (
+              <div className="space-y-4">
+                <div className="rounded-[22px] border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 sm:p-5 space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>ไม่ต้องลงชื่อเข้าสู่ระบบ Google · ใช้งานพร้อมกันได้หลายเครื่อง</span>
+                    </div>
+                    <label
+                      htmlFor="webapp-url-input"
+                      className="flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[var(--ink-primary)]"
+                    >
+                      <Link2 className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                      วางลิงก์ Google Apps Script Web App URL
+                    </label>
                     <input
-                      type="text"
-                      value={sheetInput}
-                      onChange={(e) => setSheetInput(e.target.value)}
-                      placeholder="https://docs.google.com/spreadsheets/d/..."
-                      className="flex-1 px-3.5 py-2.5 text-xs bg-[var(--surface-subtle)] text-[var(--ink-primary)] border border-[var(--border-hairline)] rounded-xl focus:outline-none focus:border-[var(--accent)]"
+                      id="webapp-url-input"
+                      type="url"
+                      value={webAppInput}
+                      onChange={(e) => {
+                        setWebAppInput(e.target.value);
+                        setLocalError(null);
+                      }}
+                      placeholder="https://script.google.com/macros/s/.../exec"
+                      className="w-full px-3.5 py-2.5 text-xs bg-[var(--surface-card)] text-[var(--ink-primary)] border border-[var(--border-hairline)] rounded-xl focus:outline-none focus:border-[var(--accent)]"
                     />
-                    {sync.linkedMeta?.spreadsheetUrl && (
-                      <a
-                        href={sync.linkedMeta.spreadsheetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="tactile-press inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] hover:border-[var(--accent)] text-xs font-semibold text-[var(--ink-primary)] whitespace-nowrap shrink-0"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5 text-[var(--accent)]" />
-                        เปิดไฟล์
-                      </a>
+                    {inputIsSheetUrl && (
+                      <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300 leading-relaxed">
+                        ลิงก์นี้เป็นหน้าแก้ไข Google Sheet — กรุณาทำตาม 4 ขั้นตอนด้านล่างเพื่อคัดลอกลิงก์{' '}
+                        <span className="font-bold">Web app URL</span> (ขึ้นต้นด้วย{' '}
+                        <code className="font-mono">https://script.google.com/macros/s/.../exec</code>) มาวางแทนค่ะ
+                      </p>
                     )}
                   </div>
-                  {sync.linkedMeta && (
-                    <p className="text-[11px] text-[var(--ink-subtle)] truncate">
-                      ไฟล์ที่เชื่อมอยู่:{' '}
-                      <span className="font-semibold text-[var(--ink-muted)]">
-                        {sync.linkedMeta.spreadsheetTitle}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleConnectMerge()}
+                      className="bento-pill-primary inline-flex items-center justify-center gap-2 px-4 h-11 text-xs font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      {isBusy ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Radio className="w-4 h-4" />
+                      )}
+                      <span>เชื่อมต่อ & ซิงค์ผสานข้อมูล 2 เครื่อง</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleConnectPullOnly()}
+                      className="tactile-press inline-flex items-center justify-center gap-2 px-4 h-11 rounded-full bg-[var(--surface-card)] hover:bg-[var(--border-subtle)] border border-[var(--border-hairline)] text-xs font-bold text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                    >
+                      <CloudDownload className="w-4 h-4 text-[var(--accent)]" />
+                      <span>ดึงข้อมูลจาก Sheet (สำหรับเครื่องที่ 2)</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4-Step Guide + Copyable Apps Script */}
+                <div className="rounded-[22px] border border-[var(--border-hairline)] bg-[var(--surface-card)] p-4 sm:p-5 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs sm:text-sm font-extrabold text-[var(--ink-primary)]">
+                        วิธีสร้าง Web App URL ใน Google Sheet (ทำครั้งเดียวใช้ได้ทุกเครื่อง)
+                      </p>
+                      <p className="text-[11px] text-[var(--ink-subtle)] mt-0.5">
+                        เมื่อสร้างเสร็จแล้ว เครื่องที่ 2 ไม่ต้องทำซ้ำ แค่เปิดลิงก์แชร์จากเครื่องที่ 1 ได้เลย
+                      </p>
+                    </div>
+                  </div>
+
+                  <ol className="space-y-2.5 text-xs text-[var(--ink-muted)] leading-relaxed">
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-[var(--bento-mint)] text-[var(--bento-ink)] font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
+                        1
                       </span>
-                    </p>
+                      <span>
+                        เปิดไฟล์ Google Sheet เปล่าของคลินิก แล้วกดเมนู{' '}
+                        <strong className="text-[var(--ink-primary)]">ส่วนขยาย (Extensions)</strong>{' '}
+                        → <strong className="text-[var(--ink-primary)]">Apps Script</strong>
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-[var(--bento-mint)] text-[var(--bento-ink)] font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
+                        2
+                      </span>
+                      <span>
+                        ลบโค้ดเดิมในหน้าจอออกให้หมด กดปุ่ม{' '}
+                        <strong className="text-[var(--ink-primary)]">คัดลอกโค้ด Apps Script</strong>{' '}
+                        ด้านล่างไปวางแทน แล้วกดบันทึก (ไอคอนแผ่นดิสก์ หรือ Ctrl+S)
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-[var(--bento-mint)] text-[var(--bento-ink)] font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
+                        3
+                      </span>
+                      <span>
+                        กดปุ่ม <strong className="text-[var(--ink-primary)]">ทำให้ใช้งานได้ (Deploy)</strong>{' '}
+                        → <strong className="text-[var(--ink-primary)]">การทำให้ใช้งานได้รายการใหม่ (New deployment)</strong>{' '}
+                        → เลือกชนิด <strong className="text-[var(--ink-primary)]">เว็บแอป (Web app)</strong> → ตั้งค่า{' '}
+                        <em>ดำเนินการในฐานะ:</em>{' '}
+                        <strong className="text-[var(--ink-primary)]">ฉัน (Me)</strong> และ{' '}
+                        <em>ผู้ที่มีสิทธิ์เข้าถึง:</em>{' '}
+                        <strong className="text-[var(--ink-primary)]">ทุกคน (Anyone)</strong> → กดยืนยันสิทธิ์
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-[var(--bento-mint)] text-[var(--bento-ink)] font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
+                        4
+                      </span>
+                      <span>
+                        คัดลอก <strong className="text-[var(--ink-primary)]">URL ของเว็บแอป</strong>{' '}
+                        (<code className="font-mono text-[11px]">https://script.google.com/macros/s/.../exec</code>)
+                        มาวางในช่องด้านบนแล้วกด <strong className="text-[var(--ink-primary)]">เชื่อมต่อ & ซิงค์ผสานข้อมูล 2 เครื่อง</strong>
+                      </span>
+                    </li>
+                  </ol>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyScript()}
+                      className="tactile-press inline-flex items-center gap-2 px-4 h-10 rounded-full bg-[var(--bento-pill-bg)] text-[var(--bento-pill-fg)] text-xs font-bold cursor-pointer shadow-xs"
+                    >
+                      {copiedCode ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          คัดลอกโค้ด Apps Script แล้ว!
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-4 h-4" />
+                          คัดลอกโค้ด Apps Script
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowCodePreview((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-full bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <Code2 className="w-3.5 h-3.5" />
+                      {showCodePreview ? 'ซ่อนโค้ด' : 'ดูโค้ด'}
+                    </button>
+                  </div>
+
+                  {showCodePreview && (
+                    <pre className="p-3 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--ink-primary)] overflow-x-auto max-h-56 overflow-y-auto select-all whitespace-pre">
+                      {GOOGLE_APPS_SCRIPT_TEMPLATE}
+                    </pre>
                   )}
                 </div>
-
-                {/* Manual Action Buttons */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => requestManualBackup(false)}
-                    className="bento-pill-primary inline-flex items-center justify-center gap-2 px-4 h-11 text-xs font-bold cursor-pointer disabled:opacity-60"
-                  >
-                    {sync.syncPhase === 'syncing' ? (
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <CloudUpload className="w-4 h-4" />
-                    )}
-                    <span>
-                      {effectiveTargetId
-                        ? 'อัปเดตสำรองลงไฟล์นี้'
-                        : 'สร้าง Google Sheet สำรองใหม่'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={isBusy || !effectiveTargetId}
-                    onClick={() => void handlePrepareRestore()}
-                    className="tactile-press inline-flex items-center justify-center gap-2 px-4 h-11 rounded-full bg-[var(--surface-subtle)] hover:bg-[var(--border-subtle)] border border-[var(--border-hairline)] text-xs font-bold text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                  >
-                    {sync.syncPhase === 'syncing' ? (
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <CloudDownload className="w-4 h-4 text-[var(--accent)]" />
-                    )}
-                    <span>ดึงข้อมูลจาก Google Sheet</span>
-                  </button>
-                </div>
-
-                {effectiveTargetId && (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => requestManualBackup(true)}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-2 text-xs font-semibold text-[var(--ink-muted)] hover:text-[var(--accent)] cursor-pointer disabled:opacity-50"
-                  >
-                    <PlusCircle className="w-3.5 h-3.5" />
-                    หรือสร้างไฟล์ Google Sheet สำรองฉบับใหม่แยกต่างหาก
-                  </button>
-                )}
               </div>
             )}
 

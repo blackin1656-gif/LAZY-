@@ -1,10 +1,3 @@
-import {
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
 import { Timestamp } from 'firebase/firestore';
 import type {
   AppointmentRecord,
@@ -15,489 +8,109 @@ import type {
   VisitSource,
   VisitStatus,
 } from '../types/clinic';
-import {
-  DEFAULT_HIS_KEYWORDS,
-  DEFAULT_TTM_PRACTITIONER,
-  getCoverageLabel,
-  getProcedureLabel,
-} from '../types/clinic';
-import { auth } from './firebase';
+import { DEFAULT_HIS_KEYWORDS, DEFAULT_TTM_PRACTITIONER } from '../types/clinic';
 import {
   buildLocalClosedDateDocId,
   DEFAULT_CLINIC_NAME,
   LOCAL_OWNER_ID,
   type LocalClinicState,
 } from './localClinicStore';
-import { getTodayISO } from './dateUtils';
 import { sanitizeId } from './validation';
 
-export const GOOGLE_SHEETS_SCOPES = [
-  'https://www.googleapis.com/auth/spreadsheets',
-];
+const SHEETS_LINK_STORAGE_KEY = 'lazy_ttm_gsheets_webapp_v2';
+const TOMBSTONE_STORAGE_KEY = 'lazy_ttm_gsheets_tombstones_v2';
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-const SHEETS_META_STORAGE_KEY = 'lazy_ttm_gsheets_meta_v1';
+export type SyncTombstones = Record<string, number>;
 
 export interface GoogleSheetsLinkMeta {
-  spreadsheetId: string;
-  spreadsheetUrl: string;
-  spreadsheetTitle: string;
-  lastBackupAt?: string;
-}
-
-const SHEET_TABS = {
-  visits: 'ทะเบียนผู้รับบริการ',
-  appointments: 'ตารางนัดหมาย',
-  closedDates: 'วันปิดรับนัด',
-  settings: 'ข้อมูลคลินิก',
-} as const;
-
-const sheetsProvider = new GoogleAuthProvider();
-for (const scope of GOOGLE_SHEETS_SCOPES) {
-  sheetsProvider.addScope(scope);
-}
-sheetsProvider.setCustomParameters({ prompt: 'select_account' });
-
-// In-memory access token cache ONLY (never stored in localStorage/sessionStorage)
-let cachedAccessToken: string | null = null;
-let isSigningIn = false;
-
-export function initGoogleSheetsAuth(
-  onConnected: (user: User, token: string) => void,
-  onDisconnected: () => void,
-): () => void {
-  return onAuthStateChanged(auth, (user) => {
-    if (user && cachedAccessToken) {
-      onConnected(user, cachedAccessToken);
-    } else if (!isSigningIn) {
-      cachedAccessToken = null;
-      onDisconnected();
-    }
-  });
-}
-
-export async function connectGoogleSheets(): Promise<{
-  user: User;
-  accessToken: string;
-}> {
-  try {
-    isSigningIn = true;
-    const result = await signInWithPopup(auth, sheetsProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('ไม่ได้รับสิทธิ์เข้าถึง Google Sheets กรุณาลองเชื่อมต่อใหม่อีกครั้ง');
-    }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
-  }
-}
-
-export async function disconnectGoogleSheets(): Promise<void> {
-  cachedAccessToken = null;
-  await signOut(auth);
-}
-
-export function getGoogleSheetsAccessToken(): string | null {
-  return cachedAccessToken;
-}
-
-export function clearGoogleSheetsAccessToken(): void {
-  cachedAccessToken = null;
-}
-
-export function loadGoogleSheetsMeta(): GoogleSheetsLinkMeta | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(SHEETS_META_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<GoogleSheetsLinkMeta>;
-    if (!parsed.spreadsheetId || typeof parsed.spreadsheetId !== 'string') return null;
-    return {
-      spreadsheetId: parsed.spreadsheetId,
-      spreadsheetUrl:
-        parsed.spreadsheetUrl ||
-        `https://docs.google.com/spreadsheets/d/${parsed.spreadsheetId}/edit`,
-      spreadsheetTitle: parsed.spreadsheetTitle || 'LAZY แพทย์แผนไทย — สำรองข้อมูล',
-      lastBackupAt: parsed.lastBackupAt,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function saveGoogleSheetsMeta(meta: GoogleSheetsLinkMeta | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!meta) {
-      window.localStorage.removeItem(SHEETS_META_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(SHEETS_META_STORAGE_KEY, JSON.stringify(meta));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function extractSpreadsheetId(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return '';
-  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  if (urlMatch?.[1]) return urlMatch[1];
-  if (/^[a-zA-Z0-9-_]{15,}$/.test(trimmed)) return trimmed;
-  return '';
-}
-
-export class SheetsAuthExpiredError extends Error {
-  constructor() {
-    super('สิทธิ์การเชื่อมต่อ Google Sheets หมดอายุแล้ว กรุณากดเชื่อมต่อบัญชี Google ใหม่อีกครั้ง');
-    this.name = 'SheetsAuthExpiredError';
-  }
-}
-
-async function sheetsFetch<T>(
-  url: string,
-  accessToken: string,
-  init: RequestInit = {},
-): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...(init.headers ?? {}),
-    },
-  });
-
-  if (res.status === 401) {
-    clearGoogleSheetsAccessToken();
-    throw new SheetsAuthExpiredError();
-  }
-
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: { message?: string; status?: string };
-  } & T;
-
-  if (!res.ok) {
-    const apiMsg = data?.error?.message || `Google Sheets API Error (${res.status})`;
-    if (res.status === 403) {
-      throw new Error(
-        `ไม่มีสิทธิ์เข้าถึงไฟล์ Google Sheet นี้ กรุณาตรวจสอบสิทธิ์การแก้ไขไฟล์ หรือสร้างไฟล์สำรองใหม่ (${apiMsg})`,
-      );
-    }
-    if (res.status === 404) {
-      throw new Error('ไม่พบไฟล์ Google Sheet ตามลิงก์หรือรหัสที่ระบุ กรุณาตรวจสอบอีกครั้ง');
-    }
-    throw new Error(apiMsg);
-  }
-
-  return data;
-}
-
-interface SheetMetadataResponse {
-  spreadsheetId: string;
+  webAppUrl: string;
   spreadsheetUrl?: string;
-  properties?: { title?: string };
-  sheets?: { properties?: { sheetId?: number; title?: string } }[];
+  spreadsheetTitle?: string;
+  lastSyncedAt?: string;
+  lastRevision?: number;
+  realtimeEnabled: boolean;
 }
 
-function buildSheetRows(state: LocalClinicState) {
-  const visitHeaders = [
-    'ID',
-    'วันที่รับบริการ',
-    'เวลา',
-    'HN',
-    'ชื่อ-สกุลผู้ป่วย',
-    'เบอร์โทร',
-    'สิทธิการรักษา',
-    'รหัสสิทธิ',
-    'หัตถการ',
-    'รหัสหัตถการ',
-    'การวินิจฉัย',
-    'แพทย์แผนไทย',
-    'ค่าบริการ (บาท)',
-    'สถานะ',
-    'แหล่งที่มา',
-    'แผนก HIS',
-    'หมายเหตุ',
-  ];
-
-  const visitRows = state.visits.map((v) => [
-    v.id,
-    v.visitDate,
-    v.visitTime,
-    v.hn,
-    v.patientName,
-    v.phone,
-    getCoverageLabel(v.coverageType, true),
-    v.coverageType,
-    v.procedures.map((p) => getProcedureLabel(p, true)).join(', '),
-    v.procedures.join('|'),
-    v.diagnosis,
-    v.practitioner,
-    v.feeAmount,
-    v.status,
-    v.source,
-    v.hisDepartment,
-    v.notes,
-  ]);
-
-  const apptHeaders = [
-    'ID',
-    'วันที่นัด',
-    'เวลานัด',
-    'HN',
-    'ชื่อ-สกุลผู้ป่วย',
-    'เบอร์โทร',
-    'สิทธิการรักษา',
-    'รหัสสิทธิ',
-    'หัตถการ',
-    'รหัสหัตถการ',
-    'แพทย์แผนไทย',
-    'สถานะนัด',
-    'หมายเหตุ',
-    'รหัสเชื่อมโยง Visit',
-  ];
-
-  const apptRows = state.appointments.map((a) => [
-    a.id,
-    a.appointmentDate,
-    a.appointmentTime,
-    a.hn,
-    a.patientName,
-    a.phone,
-    getCoverageLabel(a.coverageType, true),
-    a.coverageType,
-    a.procedures.map((p) => getProcedureLabel(p, true)).join(', '),
-    a.procedures.join('|'),
-    a.practitioner,
-    a.status,
-    a.notes,
-    a.linkedVisitId,
-  ]);
-
-  const closedHeaders = ['ID', 'วันที่ปิดรับนัด', 'เหตุผล'];
-  const closedRows = state.closedDates.map((c) => [c.id, c.date, c.reason]);
-
-  const settingsHeaders = ['หัวข้อ', 'ค่าที่บันทึก'];
-  const settingsRows = [
-    ['clinicName', state.settings.clinicName || DEFAULT_CLINIC_NAME],
-    ['defaultPractitioner', state.settings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER],
-    ['departmentKeywords', state.settings.departmentKeywords.join('|')],
-    ['seededSampleData', state.settings.seededSampleData ? 'true' : 'false'],
-    ['lastBackupAt', new Date().toISOString()],
-    ['totalVisits', String(state.visits.length)],
-    ['totalAppointments', String(state.appointments.length)],
-    ['totalClosedDates', String(state.closedDates.length)],
-  ];
-
-  return {
-    visits: [visitHeaders, ...visitRows],
-    appointments: [apptHeaders, ...apptRows],
-    closedDates: [closedHeaders, ...closedRows],
-    settings: [settingsHeaders, ...settingsRows],
-  };
+export interface SyncWireVisit {
+  id: string;
+  hn: string;
+  patientName: string;
+  phone: string;
+  visitDate: string;
+  visitTime: string;
+  coverageType: CoverageType;
+  procedures: string[];
+  diagnosis: string;
+  practitioner: string;
+  feeAmount: number;
+  status: VisitStatus;
+  source: VisitSource;
+  hisDepartment: string;
+  notes: string;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
-function quoteSheetName(name: string): string {
-  return `'${name.replace(/'/g, "''")}'`;
+export interface SyncWireAppointment {
+  id: string;
+  hn: string;
+  patientName: string;
+  phone: string;
+  appointmentDate: string;
+  appointmentTime: string;
+  coverageType: CoverageType;
+  procedures: string[];
+  practitioner: string;
+  status: AppointmentStatus;
+  notes: string;
+  linkedVisitId: string;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
-export async function backupClinicToGoogleSheets(
-  state: LocalClinicState,
-  accessToken: string,
-  targetSpreadsheetId?: string,
-): Promise<GoogleSheetsLinkMeta> {
-  const requiredTabNames = [
-    SHEET_TABS.visits,
-    SHEET_TABS.appointments,
-    SHEET_TABS.closedDates,
-    SHEET_TABS.settings,
-  ];
-
-  let spreadsheetId = targetSpreadsheetId?.trim() || '';
-  let spreadsheetTitle = `${state.settings.clinicName || DEFAULT_CLINIC_NAME} — สำรองข้อมูล (${getTodayISO()})`;
-  let spreadsheetUrl = '';
-  let sheetIdByTitle = new Map<string, number>();
-
-  if (!spreadsheetId) {
-    const created = await sheetsFetch<SheetMetadataResponse>(
-      'https://sheets.googleapis.com/v4/spreadsheets',
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          properties: {
-            title: spreadsheetTitle,
-            locale: 'th_TH',
-            timeZone: 'Asia/Bangkok',
-          },
-          sheets: requiredTabNames.map((title) => ({
-            properties: {
-              title,
-              gridProperties: { frozenRowCount: 1 },
-            },
-          })),
-        }),
-      },
-    );
-
-    spreadsheetId = created.spreadsheetId;
-    spreadsheetUrl =
-      created.spreadsheetUrl ||
-      `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
-    spreadsheetTitle = created.properties?.title || spreadsheetTitle;
-    for (const sheet of created.sheets ?? []) {
-      if (sheet.properties?.title && typeof sheet.properties.sheetId === 'number') {
-        sheetIdByTitle.set(sheet.properties.title, sheet.properties.sheetId);
-      }
-    }
-  } else {
-    // Always fetch metadata first — never assume existing tab names
-    const meta = await sheetsFetch<SheetMetadataResponse>(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-        spreadsheetId,
-      )}?fields=spreadsheetId,spreadsheetUrl,properties.title,sheets.properties`,
-      accessToken,
-    );
-
-    spreadsheetUrl =
-      meta.spreadsheetUrl ||
-      `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
-    spreadsheetTitle = meta.properties?.title || spreadsheetTitle;
-
-    for (const sheet of meta.sheets ?? []) {
-      if (sheet.properties?.title && typeof sheet.properties.sheetId === 'number') {
-        sheetIdByTitle.set(sheet.properties.title, sheet.properties.sheetId);
-      }
-    }
-
-    const missingTabs = requiredTabNames.filter((name) => !sheetIdByTitle.has(name));
-    if (missingTabs.length > 0) {
-      const addRes = await sheetsFetch<{
-        replies?: { addSheet?: { properties?: { sheetId?: number; title?: string } } }[];
-      }>(
-        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-          spreadsheetId,
-        )}:batchUpdate`,
-        accessToken,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            requests: missingTabs.map((title) => ({
-              addSheet: {
-                properties: {
-                  title,
-                  gridProperties: { frozenRowCount: 1 },
-                },
-              },
-            })),
-          }),
-        },
-      );
-      for (const reply of addRes.replies ?? []) {
-        const props = reply.addSheet?.properties;
-        if (props?.title && typeof props.sheetId === 'number') {
-          sheetIdByTitle.set(props.title, props.sheetId);
-        }
-      }
-    }
-
-    // Clear existing contents of our 4 backup tabs before writing fresh snapshot
-    await sheetsFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-        spreadsheetId,
-      )}/values:batchClear`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          ranges: requiredTabNames.map((name) => `${quoteSheetName(name)}!A:Z`),
-        }),
-      },
-    );
-  }
-
-  const rows = buildSheetRows(state);
-
-  await sheetsFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      spreadsheetId,
-    )}/values:batchUpdate`,
-    accessToken,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        valueInputOption: 'RAW',
-        data: [
-          {
-            range: `${quoteSheetName(SHEET_TABS.visits)}!A1`,
-            values: rows.visits,
-          },
-          {
-            range: `${quoteSheetName(SHEET_TABS.appointments)}!A1`,
-            values: rows.appointments,
-          },
-          {
-            range: `${quoteSheetName(SHEET_TABS.closedDates)}!A1`,
-            values: rows.closedDates,
-          },
-          {
-            range: `${quoteSheetName(SHEET_TABS.settings)}!A1`,
-            values: rows.settings,
-          },
-        ],
-      }),
-    },
-  );
-
-  // Format header rows cleanly (bold + soft lavender tint)
-  const formatRequests = requiredTabNames
-    .map((name) => sheetIdByTitle.get(name))
-    .filter((id): id is number => typeof id === 'number')
-    .map((sheetId) => ({
-      repeatCell: {
-        range: {
-          sheetId,
-          startRowIndex: 0,
-          endRowIndex: 1,
-        },
-        cell: {
-          userEnteredFormat: {
-            backgroundColor: { red: 0.91, green: 0.89, blue: 0.99 },
-            textFormat: { bold: true },
-          },
-        },
-        fields: 'userEnteredFormat(backgroundColor,textFormat)',
-      },
-    }));
-
-  if (formatRequests.length > 0) {
-    await sheetsFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-        spreadsheetId,
-      )}:batchUpdate`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({ requests: formatRequests }),
-      },
-    ).catch(() => {
-      // Non-critical styling failure should not fail backup
-    });
-  }
-
-  const resultMeta: GoogleSheetsLinkMeta = {
-    spreadsheetId,
-    spreadsheetUrl,
-    spreadsheetTitle,
-    lastBackupAt: new Date().toISOString(),
-  };
-  saveGoogleSheetsMeta(resultMeta);
-  return resultMeta;
+export interface SyncWireClosedDate {
+  id: string;
+  date: string;
+  reason: string;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
-const VALID_COVERAGES = new Set<CoverageType>([
+export interface SyncWireSettings {
+  clinicName: string;
+  defaultPractitioner: string;
+  practitioners: string[];
+  departmentKeywords: string[];
+  updatedAtMs: number;
+}
+
+export interface SyncWirePayload {
+  visits: SyncWireVisit[];
+  appointments: SyncWireAppointment[];
+  closedDates: SyncWireClosedDate[];
+  settings: SyncWireSettings;
+}
+
+interface AppsScriptResponse {
+  ok?: boolean;
+  error?: string;
+  spreadsheetTitle?: string;
+  spreadsheetUrl?: string;
+  revision?: number;
+  syncedAt?: string;
+  data?: Partial<SyncWirePayload>;
+  tombstones?: SyncTombstones;
+}
+
+export interface RemoteSyncResult {
+  state: LocalClinicState;
+  meta: GoogleSheetsLinkMeta;
+  tombstones: SyncTombstones;
+  revision: number;
+}
+
+const VALID_COVERAGE = new Set<CoverageType>([
   'UC',
   'SSS',
   'CSMBS',
@@ -511,11 +124,7 @@ const VALID_VISIT_STATUS = new Set<VisitStatus>([
   'completed',
   'cancelled',
 ]);
-const VALID_VISIT_SOURCE = new Set<VisitSource>([
-  'manual',
-  'his_import',
-  'appointment',
-]);
+const VALID_VISIT_SOURCE = new Set<VisitSource>(['manual', 'his_import', 'appointment']);
 const VALID_APPT_STATUS = new Set<AppointmentStatus>([
   'scheduled',
   'confirmed',
@@ -524,244 +133,805 @@ const VALID_APPT_STATUS = new Set<AppointmentStatus>([
   'cancelled',
 ]);
 
-function cell(row: string[], index: number): string {
-  return typeof row[index] === 'string' ? row[index].trim() : '';
+export function normalizeWebAppUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    const isGoogleScript =
+      (parsed.hostname === 'script.google.com' ||
+        parsed.hostname === 'script.googleusercontent.com') &&
+      parsed.pathname.includes('/macros/');
+    if (!isGoogleScript) return '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
 }
 
-export async function fetchClinicBackupFromGoogleSheets(
-  spreadsheetId: string,
-  accessToken: string,
-): Promise<{
-  state: LocalClinicState;
-  meta: GoogleSheetsLinkMeta;
-}> {
-  const metaRes = await sheetsFetch<SheetMetadataResponse>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      spreadsheetId,
-    )}?fields=spreadsheetId,spreadsheetUrl,properties.title,sheets.properties`,
-    accessToken,
-  );
+export function isGoogleSheetEditUrl(raw: string): boolean {
+  return /docs\.google\.com\/spreadsheets\/d\//i.test(raw.trim());
+}
 
-  const existingTitles = new Set(
-    (metaRes.sheets ?? [])
-      .map((s) => s.properties?.title)
-      .filter((t): t is string => Boolean(t)),
-  );
+export function buildDeviceShareSyncUrl(webAppUrl: string): string {
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('sync', webAppUrl);
+  return url.toString();
+}
 
-  const tabsToRead = [
-    SHEET_TABS.visits,
-    SHEET_TABS.appointments,
-    SHEET_TABS.closedDates,
-    SHEET_TABS.settings,
-  ].filter((t) => existingTitles.has(t));
-
-  if (tabsToRead.length === 0) {
-    throw new Error(
-      'ไม่พบแผ่นงานสำรองข้อมูลของระบบ LAZY ใน Google Sheet นี้ (ต้องมีแท็บ "ทะเบียนผู้รับบริการ" หรือ "ตารางนัดหมาย")',
-    );
+export function extractSyncUrlFromWindowLocation(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('sync');
+    if (!raw) return '';
+    return normalizeWebAppUrl(raw);
+  } catch {
+    return '';
   }
+}
 
-  const params = new URLSearchParams();
-  for (const tab of tabsToRead) {
-    params.append('ranges', `${quoteSheetName(tab)}!A1:Q5000`);
+export function clearSyncParamFromWindowLocation(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('sync')) return;
+    url.searchParams.delete('sync');
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, document.title, clean || '/');
+  } catch {
+    // Ignore history API restrictions
   }
+}
 
-  const valuesRes = await sheetsFetch<{
-    valueRanges?: { range?: string; values?: string[][] }[];
-  }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-      spreadsheetId,
-    )}/values:batchGet?${params.toString()}`,
-    accessToken,
-  );
+export function loadGoogleSheetsMeta(): GoogleSheetsLinkMeta | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SHEETS_LINK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GoogleSheetsLinkMeta>;
+    const normalized = normalizeWebAppUrl(parsed.webAppUrl || '');
+    if (!normalized) return null;
+    return {
+      webAppUrl: normalized,
+      spreadsheetUrl: parsed.spreadsheetUrl || undefined,
+      spreadsheetTitle: parsed.spreadsheetTitle || undefined,
+      lastSyncedAt: parsed.lastSyncedAt || undefined,
+      lastRevision: typeof parsed.lastRevision === 'number' ? parsed.lastRevision : undefined,
+      realtimeEnabled: Boolean(parsed.realtimeEnabled),
+    };
+  } catch {
+    return null;
+  }
+}
 
-  const rowsByTab = new Map<string, string[][]>();
-  (valuesRes.valueRanges ?? []).forEach((vr, idx) => {
-    const tabName = tabsToRead[idx];
-    if (tabName) {
-      rowsByTab.set(tabName, vr.values ?? []);
+export function saveGoogleSheetsMeta(meta: GoogleSheetsLinkMeta | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!meta) {
+      window.localStorage.removeItem(SHEETS_LINK_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(SHEETS_LINK_STORAGE_KEY, JSON.stringify(meta));
     }
-  });
-
-  const now = Timestamp.fromMillis(Date.now());
-
-  const visitsRaw = (rowsByTab.get(SHEET_TABS.visits) ?? []).slice(1);
-  const visits: VisitRecord[] = visitsRaw
-    .filter((r) => r.some((val) => val && val.trim()))
-    .map((r) => {
-      const covRaw = cell(r, 7) as CoverageType;
-      const statusRaw = cell(r, 13) as VisitStatus;
-      const sourceRaw = cell(r, 14) as VisitSource;
-      const procCodes = cell(r, 9)
-        .split('|')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const feeNum = Number(cell(r, 12).replace(/,/g, ''));
-
-      return {
-        id: cell(r, 0) || sanitizeId('visit'),
-        ownerId: LOCAL_OWNER_ID,
-        visitDate: cell(r, 1),
-        visitTime: cell(r, 2) || '09:00',
-        hn: cell(r, 3),
-        patientName: cell(r, 4),
-        phone: cell(r, 5),
-        coverageType: VALID_COVERAGES.has(covRaw) ? covRaw : 'UC',
-        procedures: procCodes.length > 0 ? procCodes : ['MASSAGE'],
-        diagnosis: cell(r, 10),
-        practitioner: cell(r, 11) || DEFAULT_TTM_PRACTITIONER,
-        feeAmount: Number.isFinite(feeNum) && feeNum >= 0 ? feeNum : 0,
-        status: VALID_VISIT_STATUS.has(statusRaw) ? statusRaw : 'completed',
-        source: VALID_VISIT_SOURCE.has(sourceRaw) ? sourceRaw : 'manual',
-        hisDepartment: cell(r, 15) || 'คลินิกแพทย์แผนไทย',
-        notes: cell(r, 16),
-        createdAt: now,
-        updatedAt: now,
-      };
-    });
-
-  const apptsRaw = (rowsByTab.get(SHEET_TABS.appointments) ?? []).slice(1);
-  const appointments: AppointmentRecord[] = apptsRaw
-    .filter((r) => r.some((val) => val && val.trim()))
-    .map((r) => {
-      const covRaw = cell(r, 7) as CoverageType;
-      const statusRaw = cell(r, 11) as AppointmentStatus;
-      const procCodes = cell(r, 9)
-        .split('|')
-        .map((s) => s.trim())
-        .filter(Boolean);
-
-      return {
-        id: cell(r, 0) || sanitizeId('appt'),
-        ownerId: LOCAL_OWNER_ID,
-        appointmentDate: cell(r, 1),
-        appointmentTime: cell(r, 2) || '09:30',
-        hn: cell(r, 3),
-        patientName: cell(r, 4),
-        phone: cell(r, 5),
-        coverageType: VALID_COVERAGES.has(covRaw) ? covRaw : 'UC',
-        procedures: procCodes.length > 0 ? procCodes : ['MASSAGE'],
-        practitioner: cell(r, 10) || DEFAULT_TTM_PRACTITIONER,
-        status: VALID_APPT_STATUS.has(statusRaw) ? statusRaw : 'scheduled',
-        notes: cell(r, 12),
-        linkedVisitId: cell(r, 13),
-        createdAt: now,
-        updatedAt: now,
-      };
-    });
-
-  const closedRaw = (rowsByTab.get(SHEET_TABS.closedDates) ?? []).slice(1);
-  const closedDates: ClosedAppointmentDate[] = closedRaw
-    .filter((r) => /^\d{4}-\d{2}-\d{2}$/.test(cell(r, 1)))
-    .map((r) => {
-      const dateStr = cell(r, 1);
-      return {
-        id: cell(r, 0) || buildLocalClosedDateDocId(dateStr),
-        ownerId: LOCAL_OWNER_ID,
-        date: dateStr,
-        reason: cell(r, 2),
-        createdAt: now,
-        updatedAt: now,
-      };
-    })
-    .sort((a, b) => a.date.localeCompare(b.date));
-
-  const settingsMap = new Map<string, string>();
-  for (const r of (rowsByTab.get(SHEET_TABS.settings) ?? []).slice(1)) {
-    const k = cell(r, 0);
-    if (k) settingsMap.set(k, cell(r, 1));
+  } catch {
+    // Ignore storage quota errors
   }
+}
 
-  const parsedKeywords = (settingsMap.get('departmentKeywords') || '')
-    .split('|')
-    .map((s) => s.trim())
-    .filter(Boolean);
+export function pruneTombstones(tombstones: SyncTombstones): SyncTombstones {
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+  const cleaned: SyncTombstones = {};
+  for (const [id, ts] of Object.entries(tombstones)) {
+    if (typeof ts === 'number' && Number.isFinite(ts) && ts >= cutoff) {
+      cleaned[id] = ts;
+    }
+  }
+  return cleaned;
+}
 
-  const state: LocalClinicState = {
+export function loadSyncTombstones(): SyncTombstones {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(TOMBSTONE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as SyncTombstones;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return pruneTombstones(parsed);
+  } catch {
+    return {};
+  }
+}
+
+export function saveSyncTombstones(tombstones: SyncTombstones): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      TOMBSTONE_STORAGE_KEY,
+      JSON.stringify(pruneTombstones(tombstones)),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function serializeClinicStateForWire(state: LocalClinicState): SyncWirePayload {
+  const fallbackNow = Date.now();
+  return {
+    visits: state.visits.map((v) => ({
+      id: v.id,
+      hn: v.hn || '',
+      patientName: v.patientName || '',
+      phone: v.phone || '',
+      visitDate: v.visitDate || '',
+      visitTime: v.visitTime || '',
+      coverageType: v.coverageType,
+      procedures: Array.isArray(v.procedures) ? v.procedures : [],
+      diagnosis: v.diagnosis || '',
+      practitioner: v.practitioner || '',
+      feeAmount: Number.isFinite(v.feeAmount) ? v.feeAmount : 0,
+      status: v.status,
+      source: v.source,
+      hisDepartment: v.hisDepartment || '',
+      notes: v.notes || '',
+      createdAtMs: v.createdAt?.toMillis() ?? fallbackNow,
+      updatedAtMs: v.updatedAt?.toMillis() ?? v.createdAt?.toMillis() ?? fallbackNow,
+    })),
+    appointments: state.appointments.map((a) => ({
+      id: a.id,
+      hn: a.hn || '',
+      patientName: a.patientName || '',
+      phone: a.phone || '',
+      appointmentDate: a.appointmentDate || '',
+      appointmentTime: a.appointmentTime || '',
+      coverageType: a.coverageType,
+      procedures: Array.isArray(a.procedures) ? a.procedures : [],
+      practitioner: a.practitioner || '',
+      status: a.status,
+      notes: a.notes || '',
+      linkedVisitId: a.linkedVisitId || '',
+      createdAtMs: a.createdAt?.toMillis() ?? fallbackNow,
+      updatedAtMs: a.updatedAt?.toMillis() ?? a.createdAt?.toMillis() ?? fallbackNow,
+    })),
+    closedDates: state.closedDates.map((c) => ({
+      id: c.id,
+      date: c.date,
+      reason: c.reason || '',
+      createdAtMs: c.createdAt?.toMillis() ?? fallbackNow,
+      updatedAtMs: c.updatedAt?.toMillis() ?? c.createdAt?.toMillis() ?? fallbackNow,
+    })),
+    settings: {
+      clinicName: state.settings.clinicName || DEFAULT_CLINIC_NAME,
+      defaultPractitioner: state.settings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER,
+      practitioners:
+        Array.isArray(state.settings.practitioners) && state.settings.practitioners.length > 0
+          ? state.settings.practitioners
+          : [state.settings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER],
+      departmentKeywords:
+        Array.isArray(state.settings.departmentKeywords) &&
+        state.settings.departmentKeywords.length > 0
+          ? state.settings.departmentKeywords
+          : [...DEFAULT_HIS_KEYWORDS],
+      updatedAtMs: state.settings.updatedAt?.toMillis() ?? fallbackNow,
+    },
+  };
+}
+
+function toTimestamp(ms?: number): Timestamp {
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+    return Timestamp.fromMillis(ms);
+  }
+  return Timestamp.fromMillis(Date.now());
+}
+
+export function hydrateClinicStateFromWire(
+  wire: Partial<SyncWirePayload> | undefined,
+  existingImportLogs: LocalClinicState['importLogs'] = [],
+): LocalClinicState {
+  const visits: VisitRecord[] = Array.isArray(wire?.visits)
+    ? wire.visits
+        .filter((v): v is SyncWireVisit => Boolean(v && typeof v === 'object'))
+        .map((v) => ({
+          id: (v.id || '').trim() || sanitizeId('visit'),
+          ownerId: LOCAL_OWNER_ID,
+          hn: String(v.hn ?? '').trim(),
+          patientName: String(v.patientName ?? '').trim(),
+          phone: String(v.phone ?? '').trim(),
+          visitDate: String(v.visitDate ?? '').trim(),
+          visitTime: String(v.visitTime ?? '').trim(),
+          coverageType: VALID_COVERAGE.has(v.coverageType) ? v.coverageType : 'UC',
+          procedures: Array.isArray(v.procedures)
+            ? v.procedures.map((p) => String(p).trim()).filter(Boolean)
+            : [],
+          diagnosis: String(v.diagnosis ?? '').trim(),
+          practitioner: String(v.practitioner ?? '').trim(),
+          feeAmount: Number.isFinite(Number(v.feeAmount)) ? Math.max(0, Number(v.feeAmount)) : 0,
+          status: VALID_VISIT_STATUS.has(v.status) ? v.status : 'completed',
+          source: VALID_VISIT_SOURCE.has(v.source) ? v.source : 'manual',
+          hisDepartment: String(v.hisDepartment ?? '').trim(),
+          notes: String(v.notes ?? '').trim(),
+          createdAt: toTimestamp(v.createdAtMs),
+          updatedAt: toTimestamp(v.updatedAtMs ?? v.createdAtMs),
+        }))
+    : [];
+
+  const appointments: AppointmentRecord[] = Array.isArray(wire?.appointments)
+    ? wire.appointments
+        .filter((a): a is SyncWireAppointment => Boolean(a && typeof a === 'object'))
+        .map((a) => ({
+          id: (a.id || '').trim() || sanitizeId('appt'),
+          ownerId: LOCAL_OWNER_ID,
+          hn: String(a.hn ?? '').trim(),
+          patientName: String(a.patientName ?? '').trim(),
+          phone: String(a.phone ?? '').trim(),
+          appointmentDate: String(a.appointmentDate ?? '').trim(),
+          appointmentTime: String(a.appointmentTime ?? '').trim(),
+          coverageType: VALID_COVERAGE.has(a.coverageType) ? a.coverageType : 'UC',
+          procedures: Array.isArray(a.procedures)
+            ? a.procedures.map((p) => String(p).trim()).filter(Boolean)
+            : [],
+          practitioner: String(a.practitioner ?? '').trim(),
+          status: VALID_APPT_STATUS.has(a.status) ? a.status : 'scheduled',
+          notes: String(a.notes ?? '').trim(),
+          linkedVisitId: String(a.linkedVisitId ?? '').trim(),
+          createdAt: toTimestamp(a.createdAtMs),
+          updatedAt: toTimestamp(a.updatedAtMs ?? a.createdAtMs),
+        }))
+    : [];
+
+  const closedDates: ClosedAppointmentDate[] = Array.isArray(wire?.closedDates)
+    ? wire.closedDates
+        .filter(
+          (c): c is SyncWireClosedDate =>
+            Boolean(c && typeof c === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(String(c.date || '').trim())),
+        )
+        .map((c) => {
+          const date = String(c.date).trim();
+          return {
+            id: (c.id || '').trim() || buildLocalClosedDateDocId(date),
+            ownerId: LOCAL_OWNER_ID,
+            date,
+            reason: String(c.reason ?? '').trim(),
+            createdAt: toTimestamp(c.createdAtMs),
+            updatedAt: toTimestamp(c.updatedAtMs ?? c.createdAtMs),
+          };
+        })
+        .sort((a, b) => a.date.localeCompare(b.date))
+    : [];
+
+  const rawSettings = wire?.settings;
+  const defaultPractitioner =
+    String(rawSettings?.defaultPractitioner ?? '').trim() || DEFAULT_TTM_PRACTITIONER;
+  const practitioners = Array.from(
+    new Set(
+      [
+        defaultPractitioner,
+        ...(Array.isArray(rawSettings?.practitioners) ? rawSettings.practitioners : []),
+      ]
+        .map((p) => String(p ?? '').trim())
+        .filter(Boolean),
+    ),
+  );
+  const departmentKeywords =
+    Array.isArray(rawSettings?.departmentKeywords) && rawSettings.departmentKeywords.length > 0
+      ? Array.from(
+          new Set(rawSettings.departmentKeywords.map((k) => String(k ?? '').trim()).filter(Boolean)),
+        )
+      : [...DEFAULT_HIS_KEYWORDS];
+
+  const settingsTs = toTimestamp(rawSettings?.updatedAtMs);
+
+  return {
     visits,
     appointments,
     closedDates,
-    importLogs: [],
+    importLogs: existingImportLogs,
     settings: {
       ownerId: LOCAL_OWNER_ID,
-      clinicName: settingsMap.get('clinicName') || DEFAULT_CLINIC_NAME,
-      defaultPractitioner:
-        settingsMap.get('defaultPractitioner') || DEFAULT_TTM_PRACTITIONER,
-      departmentKeywords:
-        parsedKeywords.length > 0 ? parsedKeywords : [...DEFAULT_HIS_KEYWORDS],
-      seededSampleData: settingsMap.get('seededSampleData') === 'true',
-      createdAt: now,
-      updatedAt: now,
+      clinicName: String(rawSettings?.clinicName ?? '').trim() || DEFAULT_CLINIC_NAME,
+      defaultPractitioner,
+      practitioners,
+      departmentKeywords,
+      seededSampleData: visits.length > 0 || appointments.length > 0,
+      createdAt: settingsTs,
+      updatedAt: settingsTs,
     },
   };
+}
 
-  const meta: GoogleSheetsLinkMeta = {
-    spreadsheetId,
-    spreadsheetUrl:
-      metaRes.spreadsheetUrl ||
-      `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
-    spreadsheetTitle: metaRes.properties?.title || 'LAZY แพทย์แผนไทย — สำรองข้อมูล',
-    lastBackupAt: settingsMap.get('lastBackupAt') || undefined,
+/**
+ * Deterministic fingerprint used to prevent infinite push/pull loops across devices.
+ */
+export function computeClinicFingerprint(state: LocalClinicState): string {
+  const visits = [...state.visits]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((v) => ({
+      id: v.id,
+      hn: v.hn,
+      patientName: v.patientName,
+      phone: v.phone,
+      visitDate: v.visitDate,
+      visitTime: v.visitTime,
+      coverageType: v.coverageType,
+      procedures: v.procedures,
+      diagnosis: v.diagnosis,
+      practitioner: v.practitioner,
+      feeAmount: v.feeAmount,
+      status: v.status,
+      source: v.source,
+      hisDepartment: v.hisDepartment,
+      notes: v.notes,
+    }));
+
+  const appointments = [...state.appointments]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((a) => ({
+      id: a.id,
+      hn: a.hn,
+      patientName: a.patientName,
+      phone: a.phone,
+      appointmentDate: a.appointmentDate,
+      appointmentTime: a.appointmentTime,
+      coverageType: a.coverageType,
+      procedures: a.procedures,
+      practitioner: a.practitioner,
+      status: a.status,
+      notes: a.notes,
+      linkedVisitId: a.linkedVisitId,
+    }));
+
+  const closedDates = [...state.closedDates]
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((c) => ({ id: c.id, date: c.date, reason: c.reason }));
+
+  const settings = {
+    clinicName: state.settings.clinicName,
+    defaultPractitioner: state.settings.defaultPractitioner,
+    practitioners: state.settings.practitioners ?? [],
+    departmentKeywords: state.settings.departmentKeywords,
   };
 
-  return { state, meta };
+  return JSON.stringify({ visits, appointments, closedDates, settings });
 }
 
-export function computeClinicFingerprint(state: LocalClinicState): string {
-  const visitsKey = [...state.visits]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((v) =>
-      [
-        v.id,
-        v.visitDate,
-        v.visitTime,
-        v.hn,
-        v.patientName,
-        v.phone,
-        v.coverageType,
-        v.procedures.join('|'),
-        v.diagnosis,
-        v.practitioner,
-        String(v.feeAmount),
-        v.status,
-        v.source,
-        v.hisDepartment,
-        v.notes,
-      ].join('\u001f'),
-    )
-    .join('\u001e');
-
-  const apptsKey = [...state.appointments]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((a) =>
-      [
-        a.id,
-        a.appointmentDate,
-        a.appointmentTime,
-        a.hn,
-        a.patientName,
-        a.phone,
-        a.coverageType,
-        a.procedures.join('|'),
-        a.practitioner,
-        a.status,
-        a.notes,
-        a.linkedVisitId,
-      ].join('\u001f'),
-    )
-    .join('\u001e');
-
-  const closedKey = [...state.closedDates]
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((c) => [c.id, c.date, c.reason].join('\u001f'))
-    .join('\u001e');
-
-  const settingsKey = [
-    state.settings.clinicName,
-    state.settings.defaultPractitioner,
-    state.settings.departmentKeywords.join('|'),
-    state.settings.seededSampleData ? '1' : '0',
-  ].join('\u001f');
-
-  return `${visitsKey}###${apptsKey}###${closedKey}###${settingsKey}`;
+async function parseAppsScriptJson(res: Response): Promise<AppsScriptResponse> {
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`เชื่อมต่อ Google Sheet ไม่สำเร็จ (รหัส ${res.status})`);
+  }
+  let parsed: AppsScriptResponse;
+  try {
+    parsed = JSON.parse(rawText) as AppsScriptResponse;
+  } catch {
+    throw new Error(
+      'ลิงก์ Web App ไม่ตอบกลับเป็นข้อมูล JSON — กรุณาตรวจสอบว่าได้ Deploy เป็น Web App และตั้งค่า "Who has access" เป็น "Anyone" แล้ว',
+    );
+  }
+  if (!parsed.ok) {
+    throw new Error(parsed.error || 'Google Apps Script แจ้งข้อผิดพลาดระหว่างซิงค์ข้อมูล');
+  }
+  return parsed;
 }
+
+export async function pullClinicFromAppsScript(
+  webAppUrl: string,
+  existingImportLogs: LocalClinicState['importLogs'] = [],
+  realtimeEnabled = true,
+): Promise<RemoteSyncResult> {
+  const normalized = normalizeWebAppUrl(webAppUrl);
+  if (!normalized) {
+    throw new Error(
+      'ลิงก์ไม่ถูกต้อง กรุณาวางลิงก์ Google Apps Script Web App ที่ขึ้นต้นด้วย https://script.google.com/macros/s/.../exec',
+    );
+  }
+
+  const endpoint = `${normalized}?action=pull&_t=${Date.now()}`;
+  const res = await fetch(endpoint, {
+    method: 'GET',
+    redirect: 'follow',
+  });
+  const json = await parseAppsScriptJson(res);
+  const state = hydrateClinicStateFromWire(json.data, existingImportLogs);
+  const tombstones = pruneTombstones(json.tombstones ?? {});
+  const revision = typeof json.revision === 'number' ? json.revision : 0;
+
+  const meta: GoogleSheetsLinkMeta = {
+    webAppUrl: normalized,
+    spreadsheetUrl: json.spreadsheetUrl || undefined,
+    spreadsheetTitle: json.spreadsheetTitle || 'Google Sheet คลินิก LAZY',
+    lastSyncedAt: json.syncedAt || new Date().toISOString(),
+    lastRevision: revision,
+    realtimeEnabled,
+  };
+
+  return { state, meta, tombstones, revision };
+}
+
+export async function syncClinicWithAppsScript(
+  webAppUrl: string,
+  localState: LocalClinicState,
+  tombstones: SyncTombstones,
+  mode: 'sync' | 'replace' = 'sync',
+  realtimeEnabled = true,
+): Promise<RemoteSyncResult> {
+  const normalized = normalizeWebAppUrl(webAppUrl);
+  if (!normalized) {
+    throw new Error(
+      'ลิงก์ไม่ถูกต้อง กรุณาวางลิงก์ Google Apps Script Web App ที่ขึ้นต้นด้วย https://script.google.com/macros/s/.../exec',
+    );
+  }
+
+  const payload = {
+    action: mode,
+    data: serializeClinicStateForWire(localState),
+    tombstones: pruneTombstones(tombstones),
+  };
+
+  // text/plain avoids CORS preflight so Google Apps Script Web Apps work seamlessly on Cloudflare & mobile
+  const res = await fetch(normalized, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8',
+    },
+    body: JSON.stringify(payload),
+    redirect: 'follow',
+  });
+
+  const json = await parseAppsScriptJson(res);
+  const mergedState = hydrateClinicStateFromWire(json.data, localState.importLogs);
+  const mergedTombstones = pruneTombstones(json.tombstones ?? {});
+  const revision = typeof json.revision === 'number' ? json.revision : 0;
+
+  const meta: GoogleSheetsLinkMeta = {
+    webAppUrl: normalized,
+    spreadsheetUrl: json.spreadsheetUrl || undefined,
+    spreadsheetTitle: json.spreadsheetTitle || 'Google Sheet คลินิก LAZY',
+    lastSyncedAt: json.syncedAt || new Date().toISOString(),
+    lastRevision: revision,
+    realtimeEnabled,
+  };
+
+  return {
+    state: mergedState,
+    meta,
+    tombstones: mergedTombstones,
+    revision,
+  };
+}
+
+/**
+ * Ready-to-paste Google Apps Script for multi-device real-time sync WITHOUT Google Sign-In.
+ * Uses LockService to safely merge simultaneous updates from 2+ devices.
+ */
+export const GOOGLE_APPS_SCRIPT_TEMPLATE = `/**
+ * LAZY แพทย์แผนไทย — Multi-Device Real-Time Sync Bridge (ไม่ต้องล็อกอิน Google)
+ * วิธีติดตั้ง:
+ * 1. เปิด Google Sheet ของคลินิก -> ส่วนขยาย (Extensions) -> Apps Script
+ * 2. ลบโค้ดเดิมทั้งหมดแล้ววางโค้ดนี้ลงไป กดบันทึก
+ * 3. กด "ทำให้ใช้งานได้" (Deploy) -> "การทำให้ใช้งานได้รายการใหม่" (New deployment)
+ * 4. เลือกประเภท "เว็บแอป" (Web app)
+ *    - ดำเนินการในฐานะ (Execute as): ฉัน (Me)
+ *    - ผู้ที่มีสิทธิ์เข้าถึง (Who has access): ทุกคน (Anyone)
+ * 5. กด "ทำให้ใช้งานได้" และคัดลอก Web app URL ไปวางในระบบ LAZY
+ */
+
+const TABS = {
+  visits: 'ทะเบียนผู้รับบริการ',
+  appointments: 'ตารางนัดหมาย',
+  closedDates: 'วันปิดรับนัด',
+  settings: 'ข้อมูลคลินิก',
+};
+
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function doGet(e) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const state = readAllFromSheet_(ss);
+    return jsonResponse_({
+      ok: true,
+      spreadsheetTitle: ss.getName(),
+      spreadsheetUrl: ss.getUrl(),
+      revision: state.revision,
+      syncedAt: new Date().toISOString(),
+      data: state.data,
+      tombstones: state.tombstones,
+    });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const bodyText = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const payload = JSON.parse(bodyText);
+    const action = payload.action || 'sync';
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const current = readAllFromSheet_(ss);
+
+    let nextData;
+    let nextTombstones;
+
+    if (action === 'replace') {
+      nextData = normalizeIncomingData_(payload.data || {});
+      nextTombstones = {};
+    } else {
+      const incoming = normalizeIncomingData_(payload.data || {});
+      nextTombstones = mergeTombstones_(current.tombstones, payload.tombstones || {});
+      nextData = {
+        visits: mergeRecords_(current.data.visits, incoming.visits, nextTombstones),
+        appointments: mergeRecords_(current.data.appointments, incoming.appointments, nextTombstones),
+        closedDates: mergeRecords_(current.data.closedDates, incoming.closedDates, nextTombstones),
+        settings: mergeSettings_(current.data.settings, incoming.settings),
+      };
+    }
+
+    const nextRevision = (current.revision || 0) + 1;
+    writeAllToSheet_(ss, nextData, nextTombstones, nextRevision);
+
+    return jsonResponse_({
+      ok: true,
+      spreadsheetTitle: ss.getName(),
+      spreadsheetUrl: ss.getUrl(),
+      revision: nextRevision,
+      syncedAt: new Date().toISOString(),
+      data: nextData,
+      tombstones: nextTombstones,
+    });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function jsonResponse_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getOrCreateSheet_(ss, name) {
+  return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function safeJsonParse_(str, fallback) {
+  if (!str) return fallback;
+  try { return JSON.parse(str); } catch (_) { return fallback; }
+}
+
+function num_(v, fallback) {
+  const n = Number(v);
+  return isFinite(n) ? n : fallback;
+}
+
+function normalizeIncomingData_(d) {
+  return {
+    visits: Array.isArray(d.visits) ? d.visits : [],
+    appointments: Array.isArray(d.appointments) ? d.appointments : [],
+    closedDates: Array.isArray(d.closedDates) ? d.closedDates : [],
+    settings: d.settings || {},
+  };
+}
+
+function mergeTombstones_(a, b) {
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+  const merged = {};
+  [a || {}, b || {}].forEach(function (src) {
+    Object.keys(src).forEach(function (id) {
+      const ts = num_(src[id], 0);
+      if (ts >= cutoff) {
+        merged[id] = Math.max(merged[id] || 0, ts);
+      }
+    });
+  });
+  return merged;
+}
+
+function mergeRecords_(remoteList, incomingList, tombstones) {
+  const map = {};
+  (remoteList || []).forEach(function (item) {
+    if (!item || !item.id) return;
+    map[item.id] = item;
+  });
+  (incomingList || []).forEach(function (item) {
+    if (!item || !item.id) return;
+    const prev = map[item.id];
+    if (!prev || num_(item.updatedAtMs, 0) >= num_(prev.updatedAtMs, 0)) {
+      map[item.id] = item;
+    }
+  });
+  const result = [];
+  Object.keys(map).forEach(function (id) {
+    const item = map[id];
+    const deletedAt = num_(tombstones[id], 0);
+    const updatedAt = num_(item.updatedAtMs, 0);
+    if (deletedAt > 0 && deletedAt >= updatedAt) return;
+    result.push(item);
+  });
+  return result;
+}
+
+function mergeSettings_(remote, incoming) {
+  const r = remote || {};
+  const i = incoming || {};
+  const newer = num_(i.updatedAtMs, 0) >= num_(r.updatedAtMs, 0) ? i : r;
+  const practSet = {};
+  const practs = [];
+  [].concat(newer.practitioners || [], r.practitioners || [], i.practitioners || []).forEach(function (p) {
+    const s = String(p || '').trim();
+    if (s && !practSet[s.toLowerCase()]) {
+      practSet[s.toLowerCase()] = true;
+      practs.push(s);
+    }
+  });
+  return {
+    clinicName: newer.clinicName || r.clinicName || i.clinicName || 'LAZY แพทย์แผนไทย',
+    defaultPractitioner: newer.defaultPractitioner || r.defaultPractitioner || i.defaultPractitioner || '',
+    practitioners: practs,
+    departmentKeywords: (newer.departmentKeywords && newer.departmentKeywords.length)
+      ? newer.departmentKeywords
+      : (r.departmentKeywords || i.departmentKeywords || []),
+    updatedAtMs: Math.max(num_(r.updatedAtMs, 0), num_(i.updatedAtMs, 0), Date.now()),
+  };
+}
+
+function readRows_(ss, tabName) {
+  const sheet = ss.getSheetByName(tabName);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getDisplayValues();
+}
+
+function readAllFromSheet_(ss) {
+  const visits = readRows_(ss, TABS.visits).filter(function (r) { return r[0] || r[2] || r[3]; }).map(function (r) {
+    return {
+      id: r[0] || '',
+      visitDate: r[1] || '',
+      visitTime: r[2] || '',
+      hn: r[3] || '',
+      patientName: r[4] || '',
+      phone: r[5] || '',
+      coverageType: r[6] || 'UC',
+      procedures: safeJsonParse_(r[7], []),
+      diagnosis: r[8] || '',
+      practitioner: r[9] || '',
+      feeAmount: num_(r[10], 0),
+      status: r[11] || 'completed',
+      source: r[12] || 'manual',
+      hisDepartment: r[13] || '',
+      notes: r[14] || '',
+      createdAtMs: num_(r[15], 0),
+      updatedAtMs: num_(r[16], num_(r[15], 0)),
+    };
+  });
+
+  const appointments = readRows_(ss, TABS.appointments).filter(function (r) { return r[0] || r[3] || r[4]; }).map(function (r) {
+    return {
+      id: r[0] || '',
+      appointmentDate: r[1] || '',
+      appointmentTime: r[2] || '',
+      hn: r[3] || '',
+      patientName: r[4] || '',
+      phone: r[5] || '',
+      coverageType: r[6] || 'UC',
+      procedures: safeJsonParse_(r[7], []),
+      practitioner: r[8] || '',
+      status: r[9] || 'scheduled',
+      notes: r[10] || '',
+      linkedVisitId: r[11] || '',
+      createdAtMs: num_(r[12], 0),
+      updatedAtMs: num_(r[13], num_(r[12], 0)),
+    };
+  });
+
+  const closedDates = readRows_(ss, TABS.closedDates).filter(function (r) { return r[1]; }).map(function (r) {
+    return {
+      id: r[0] || '',
+      date: r[1] || '',
+      reason: r[2] || '',
+      createdAtMs: num_(r[3], 0),
+      updatedAtMs: num_(r[4], num_(r[3], 0)),
+    };
+  });
+
+  const kv = {};
+  readRows_(ss, TABS.settings).forEach(function (r) {
+    if (r[0]) kv[r[0]] = r[1] || '';
+  });
+
+  return {
+    revision: num_(kv.sync_revision, 0),
+    tombstones: safeJsonParse_(kv.tombstones_json, {}),
+    data: {
+      visits: visits,
+      appointments: appointments,
+      closedDates: closedDates,
+      settings: {
+        clinicName: kv.clinicName || '',
+        defaultPractitioner: kv.defaultPractitioner || '',
+        practitioners: safeJsonParse_(kv.practitioners_json, []),
+        departmentKeywords: safeJsonParse_(kv.departmentKeywords_json, []),
+        updatedAtMs: num_(kv.settings_updatedAtMs, 0),
+      },
+    },
+  };
+}
+
+function writeTable_(ss, tabName, rows) {
+  const sheet = getOrCreateSheet_(ss, tabName);
+  sheet.clearContents();
+  if (!rows.length) return;
+  const range = sheet.getRange(1, 1, rows.length, rows[0].length);
+  range.setNumberFormat('@');
+  range.setValues(rows);
+  sheet.setFrozenRows(1);
+}
+
+function writeAllToSheet_(ss, data, tombstones, revision) {
+  const visitRows = [[
+    'รหัสรายการ', 'วันที่รับบริการ', 'เวลา', 'HN', 'ชื่อ-สกุลผู้ป่วย', 'เบอร์โทร',
+    'รหัสสิทธิ', 'หัตถการ (JSON)', 'การวินิจฉัย', 'แพทย์แผนไทย/ผู้นวด', 'ค่าบริการ (บาท)',
+    'สถานะ', 'แหล่งข้อมูล', 'แผนก HIS', 'หมายเหตุ', 'createdAtMs', 'updatedAtMs',
+  ]].concat((data.visits || []).map(function (v) {
+    return [
+      String(v.id || ''), String(v.visitDate || ''), String(v.visitTime || ''),
+      String(v.hn || ''), String(v.patientName || ''), String(v.phone || ''),
+      String(v.coverageType || 'UC'), JSON.stringify(v.procedures || []),
+      String(v.diagnosis || ''), String(v.practitioner || ''), String(num_(v.feeAmount, 0)),
+      String(v.status || 'completed'), String(v.source || 'manual'),
+      String(v.hisDepartment || ''), String(v.notes || ''),
+      String(num_(v.createdAtMs, Date.now())), String(num_(v.updatedAtMs, Date.now())),
+    ];
+  }));
+
+  const apptRows = [[
+    'รหัสนัดหมาย', 'วันที่นัด', 'เวลานัด', 'HN', 'ชื่อ-สกุลผู้ป่วย', 'เบอร์โทร',
+    'รหัสสิทธิ', 'หัตถการ (JSON)', 'แพทย์แผนไทย/ผู้นวด', 'สถานะ', 'หมายเหตุ',
+    'linkedVisitId', 'createdAtMs', 'updatedAtMs',
+  ]].concat((data.appointments || []).map(function (a) {
+    return [
+      String(a.id || ''), String(a.appointmentDate || ''), String(a.appointmentTime || ''),
+      String(a.hn || ''), String(a.patientName || ''), String(a.phone || ''),
+      String(a.coverageType || 'UC'), JSON.stringify(a.procedures || []),
+      String(a.practitioner || ''), String(a.status || 'scheduled'),
+      String(a.notes || ''), String(a.linkedVisitId || ''),
+      String(num_(a.createdAtMs, Date.now())), String(num_(a.updatedAtMs, Date.now())),
+    ];
+  }));
+
+  const closedRows = [[
+    'รหัสวันปิดนัด', 'วันที่ปิดรับนัด', 'เหตุผล', 'createdAtMs', 'updatedAtMs',
+  ]].concat((data.closedDates || []).map(function (c) {
+    return [
+      String(c.id || ''), String(c.date || ''), String(c.reason || ''),
+      String(num_(c.createdAtMs, Date.now())), String(num_(c.updatedAtMs, Date.now())),
+    ];
+  }));
+
+  const s = data.settings || {};
+  const settingsRows = [
+    ['หัวข้อ', 'ค่าที่บันทึก'],
+    ['clinicName', String(s.clinicName || '')],
+    ['defaultPractitioner', String(s.defaultPractitioner || '')],
+    ['practitioners_json', JSON.stringify(s.practitioners || [])],
+    ['departmentKeywords_json', JSON.stringify(s.departmentKeywords || [])],
+    ['settings_updatedAtMs', String(num_(s.updatedAtMs, Date.now()))],
+    ['sync_revision', String(revision)],
+    ['lastSyncedAt', new Date().toISOString()],
+    ['tombstones_json', JSON.stringify(tombstones || {})],
+  ];
+
+  writeTable_(ss, TABS.visits, visitRows);
+  writeTable_(ss, TABS.appointments, apptRows);
+  writeTable_(ss, TABS.closedDates, closedRows);
+  writeTable_(ss, TABS.settings, settingsRows);
+}
+`;
