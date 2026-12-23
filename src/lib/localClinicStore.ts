@@ -90,6 +90,7 @@ function createDefaultSettings(): ClinicSettings {
     ownerId: LOCAL_OWNER_ID,
     clinicName: DEFAULT_CLINIC_NAME,
     defaultPractitioner: DEFAULT_TTM_PRACTITIONER,
+    practitioners: [DEFAULT_TTM_PRACTITIONER],
     departmentKeywords: [...DEFAULT_HIS_KEYWORDS],
     seededSampleData: false,
     createdAt: now,
@@ -134,6 +135,10 @@ function serializeState(state: LocalClinicState): SerializedClinicStore {
       ownerId: state.settings.ownerId || LOCAL_OWNER_ID,
       clinicName: state.settings.clinicName || DEFAULT_CLINIC_NAME,
       defaultPractitioner: state.settings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER,
+      practitioners:
+        Array.isArray(state.settings.practitioners) && state.settings.practitioners.length > 0
+          ? state.settings.practitioners
+          : [state.settings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER],
       departmentKeywords:
         state.settings.departmentKeywords?.length > 0
           ? state.settings.departmentKeywords
@@ -207,6 +212,16 @@ function hydrateState(parsed: Partial<SerializedClinicStore>): LocalClinicState 
               ? DEFAULT_CLINIC_NAME
               : rawSettings.clinicName,
           defaultPractitioner: rawSettings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER,
+          practitioners:
+            Array.isArray(rawSettings.practitioners) && rawSettings.practitioners.length > 0
+              ? Array.from(
+                  new Set(
+                    rawSettings.practitioners
+                      .map((p) => (typeof p === 'string' ? p.trim() : ''))
+                      .filter(Boolean),
+                  ),
+                )
+              : [rawSettings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER],
           departmentKeywords:
             Array.isArray(rawSettings.departmentKeywords) && rawSettings.departmentKeywords.length > 0
               ? rawSettings.departmentKeywords
@@ -568,6 +583,7 @@ export function saveLocalClinicSettings(
   updates: {
     clinicName: string;
     defaultPractitioner: string;
+    practitioners?: string[];
     departmentKeywords: string[];
     seededSampleData: boolean;
   },
@@ -577,6 +593,14 @@ export function saveLocalClinicSettings(
   const defaultPractitioner =
     clampString(updates.defaultPractitioner, FIELD_LIMITS.practitionerMax) ||
     DEFAULT_TTM_PRACTITIONER;
+  const sourcePractitioners = updates.practitioners ?? state.settings.practitioners ?? [];
+  const cleanedPractitioners = Array.from(
+    new Set(
+      [defaultPractitioner, ...sourcePractitioners]
+        .map((p) => clampString(p, FIELD_LIMITS.practitionerMax))
+        .filter(Boolean),
+    ),
+  ).slice(0, 30);
   const cleanedKeywords = Array.from(
     new Set(updates.departmentKeywords.map((k) => k.trim()).filter(Boolean)),
   ).slice(0, FIELD_LIMITS.keywordsMax);
@@ -590,12 +614,32 @@ export function saveLocalClinicSettings(
       ownerId: LOCAL_OWNER_ID,
       clinicName,
       defaultPractitioner,
+      practitioners: cleanedPractitioners,
       departmentKeywords,
       seededSampleData: updates.seededSampleData,
       createdAt: state.settings.createdAt ?? now,
       updatedAt: now,
     },
   };
+}
+
+export function addLocalClinicPractitioner(
+  state: LocalClinicState,
+  practitionerName: string,
+): LocalClinicState {
+  const cleaned = clampString(practitionerName, FIELD_LIMITS.practitionerMax);
+  if (!cleaned) return state;
+  const existing = state.settings.practitioners ?? [state.settings.defaultPractitioner];
+  if (existing.some((p) => p.trim().toLowerCase() === cleaned.toLowerCase())) {
+    return state;
+  }
+  return saveLocalClinicSettings(state, {
+    clinicName: state.settings.clinicName,
+    defaultPractitioner: state.settings.defaultPractitioner,
+    practitioners: [...existing, cleaned],
+    departmentKeywords: state.settings.departmentKeywords,
+    seededSampleData: Boolean(state.settings.seededSampleData),
+  });
 }
 
 export function loadLocalSampleClinicData(state: LocalClinicState): LocalClinicState {

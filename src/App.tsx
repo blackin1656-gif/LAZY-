@@ -27,6 +27,7 @@ import type {
 } from './types/clinic';
 import { DEFAULT_HIS_KEYWORDS, DEFAULT_TTM_PRACTITIONER } from './types/clinic';
 import {
+  addLocalClinicPractitioner,
   buildLocalClosedDateDocId,
   checkInLocalAppointmentToVisit,
   createLocalAppointment,
@@ -165,6 +166,8 @@ function ClinicWorkspace() {
   }, [retentionTargetFyBEInput, defaultRetentionFyBE]);
   const [clinicNameInput, setClinicNameInput] = useState('');
   const [practitionerInput, setPractitionerInput] = useState('');
+  const [practitionersListInput, setPractitionersListInput] = useState<string[]>([]);
+  const [newSettingsPractitionerInput, setNewSettingsPractitionerInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -290,6 +293,26 @@ function ClinicWorkspace() {
     }
     return unique;
   }, [visits, appointments]);
+
+  const availablePractitioners = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const candidates = [
+      settings?.defaultPractitioner || DEFAULT_TTM_PRACTITIONER,
+      ...(settings?.practitioners ?? []),
+      ...appointments.map((a) => a.practitioner),
+      ...visits.map((v) => v.practitioner),
+    ];
+    for (const raw of candidates) {
+      const cleaned = (raw || '').trim();
+      if (!cleaned) continue;
+      const key = cleaned.replace(/\s+/g, ' ').toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(cleaned);
+    }
+    return list;
+  }, [settings?.defaultPractitioner, settings?.practitioners, appointments, visits]);
 
   if (showLandingPreview) {
     return (
@@ -554,9 +577,20 @@ function ClinicWorkspace() {
     }
   };
 
+  const handleAddPractitioner = (name: string) => {
+    const cleaned = name.trim();
+    if (!cleaned) return;
+    commitStoreUpdate((prev) => addLocalClinicPractitioner(prev, cleaned));
+    showToast(`เพิ่มรายชื่อผู้นวด "${cleaned}" แล้ว`);
+  };
+
   const openClinicSettings = () => {
     setClinicNameInput(clinicName);
     setPractitionerInput(defaultPractitioner);
+    setPractitionersListInput(
+      settings?.practitioners?.length ? [...settings.practitioners] : [...availablePractitioners],
+    );
+    setNewSettingsPractitionerInput('');
     setSettingsModalOpen(true);
   };
 
@@ -564,10 +598,15 @@ function ClinicWorkspace() {
     e.preventDefault();
     setSavingSettings(true);
     try {
+      const pendingNew = newSettingsPractitionerInput.trim();
+      const mergedPractitioners = pendingNew
+        ? [...practitionersListInput, pendingNew]
+        : practitionersListInput;
       commitStoreUpdate((prev) =>
         saveLocalClinicSettings(prev, {
           clinicName: clinicNameInput,
           defaultPractitioner: practitionerInput,
+          practitioners: mergedPractitioners,
           departmentKeywords,
           seededSampleData: Boolean(settings?.seededSampleData),
         }),
@@ -1068,9 +1107,12 @@ function ClinicWorkspace() {
         editingAppointment={editingAppt}
         prefillAppointment={apptPrefill}
         existingPatients={existingPatients}
+        existingAppointments={appointments}
+        availablePractitioners={availablePractitioners}
         closedDatesMap={closedDatesMap}
         defaultDate={apptDefaultDate}
         defaultPractitioner={defaultPractitioner}
+        onAddPractitioner={handleAddPractitioner}
         onClose={() => {
           setApptModalOpen(false);
           setEditingAppt(null);
@@ -1171,7 +1213,7 @@ function ClinicWorkspace() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-[var(--ink-muted)] mb-1.5">
-                  ชื่อแพทย์แผนไทยเริ่มต้นในฟอร์ม
+                  ชื่อแพทย์แผนไทย / ผู้นวดเริ่มต้นในฟอร์ม
                 </label>
                 <input
                   type="text"
@@ -1181,6 +1223,78 @@ function ClinicWorkspace() {
                   required
                   className="w-full px-3 py-2 text-sm bg-[var(--surface-subtle)] text-[var(--ink-primary)] border border-[var(--border-hairline)] rounded-xl focus:outline-none focus:border-[var(--accent)]"
                 />
+              </div>
+              <div className="p-3.5 rounded-2xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] space-y-2.5">
+                <p className="text-xs font-semibold text-[var(--ink-primary)]">
+                  รายชื่อผู้นวด / แพทย์แผนไทยประจำคลินิก (รองรับนัดเวลาเดียวกันหลายคน)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {practitionersListInput.map((name) => (
+                    <span
+                      key={name}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--surface-card)] text-[var(--ink-primary)] border border-[var(--border-hairline)]"
+                    >
+                      <span>{name}</span>
+                      {practitionersListInput.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPractitionersListInput((prev) => prev.filter((item) => item !== name))
+                          }
+                          aria-label={`ลบรายชื่อ ${name}`}
+                          className="text-[var(--ink-subtle)] hover:text-rose-600 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newSettingsPractitionerInput}
+                    onChange={(e) => setNewSettingsPractitionerInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const trimmed = newSettingsPractitionerInput.trim();
+                        if (
+                          trimmed &&
+                          !practitionersListInput.some(
+                            (p) => p.trim().toLowerCase() === trimmed.toLowerCase(),
+                          )
+                        ) {
+                          setPractitionersListInput((prev) => [...prev, trimmed]);
+                          setNewSettingsPractitionerInput('');
+                        }
+                      }
+                    }}
+                    maxLength={100}
+                    placeholder="เพิ่มชื่อผู้นวดอีกคน เช่น พท. สมหญิง ใจดี"
+                    className="flex-1 px-3 py-1.5 text-xs bg-[var(--surface-card)] text-[var(--ink-primary)] border border-[var(--border-hairline)] rounded-xl focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newSettingsPractitionerInput.trim()}
+                    onClick={() => {
+                      const trimmed = newSettingsPractitionerInput.trim();
+                      if (
+                        trimmed &&
+                        !practitionersListInput.some(
+                          (p) => p.trim().toLowerCase() === trimmed.toLowerCase(),
+                        )
+                      ) {
+                        setPractitionersListInput((prev) => [...prev, trimmed]);
+                        setNewSettingsPractitionerInput('');
+                      }
+                    }}
+                    className="tactile-press inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[var(--accent-text)] bg-[var(--accent-tint)] border border-[var(--accent-soft-border)] rounded-full disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    เพิ่มรายชื่อ
+                  </button>
+                </div>
               </div>
               <div>
                 <p className="text-xs font-medium text-[var(--ink-muted)] mb-2">

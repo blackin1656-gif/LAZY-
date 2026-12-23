@@ -182,3 +182,22 @@ export function getThaiFiscalYearRange(fyCE: number): ThaiFiscalYearRange {
   };
 }
 
+/**
+ * Normalizes appointment time strings such as "9:30", "09:30", "09.30 น." to "09.30"
+ * so duplicate time-slot lock detection works reliably across formats.
+ */
+export function normalizeAppointmentTimeKey(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/\s*น\.?\s*$/u, '')
+    .replace(/:/g, '.')
+    .replace(/\s+/g, '');
+  if (!cleaned) return '';
+  const match = /^(\d{1,2})\.(\d{2})$/.exec(cleaned);
+  if (match) {
+    return `${match[1].padStart(2, '0')}.${match[2]}`;
+  }
+  return cleaned.toLowerCase();
+}
+
+

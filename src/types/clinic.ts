@@ -72,6 +72,7 @@ export interface ClinicSettings {
   ownerId: string;
   clinicName: string;
   defaultPractitioner: string;
+  practitioners?: string[];
   departmentKeywords: string[];
   seededSampleData: boolean;
   createdAt?: Timestamp;
