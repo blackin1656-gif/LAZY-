@@ -146,6 +146,10 @@ function ClinicWorkspace() {
   const [editingAppt, setEditingAppt] = useState<AppointmentRecord | null>(null);
   const [apptPrefill, setApptPrefill] = useState<AppointmentPrefill | null>(null);
   const [apptDefaultDate, setApptDefaultDate] = useState(getTodayISO());
+  const [lastSavedApptSignal, setLastSavedApptSignal] = useState<{
+    date: string;
+    seq: number;
+  } | null>(null);
 
   const [selectedPatientHn, setSelectedPatientHn] = useState<string | null>(null);
 
@@ -438,6 +442,13 @@ function ClinicWorkspace() {
     } else {
       commitStoreUpdate((prev) => createLocalAppointment(prev, input).nextState);
       showToast('สร้างนัดหมายผู้ป่วยใหม่เรียบร้อยแล้ว');
+    }
+    if (input.appointmentDate && /^\d{4}-\d{2}-\d{2}$/.test(input.appointmentDate.trim())) {
+      const savedDate = input.appointmentDate.trim();
+      setLastSavedApptSignal((prev) => ({
+        date: savedDate,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
     }
   };
 
@@ -1034,6 +1045,7 @@ function ClinicWorkspace() {
               appointments={appointments}
               closedDates={closedDates}
               loading={loadingData}
+              lastSavedAppointmentSignal={lastSavedApptSignal}
               onOpenNewAppointment={(date) => {
                 setEditingAppt(null);
                 setApptPrefill(null);

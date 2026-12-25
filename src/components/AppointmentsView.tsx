@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   Calendar,
@@ -43,6 +43,7 @@ interface AppointmentsViewProps {
   appointments: AppointmentRecord[];
   closedDates: ClosedAppointmentDate[];
   loading: boolean;
+  lastSavedAppointmentSignal?: { date: string; seq: number } | null;
   onOpenNewAppointment: (defaultDate?: string) => void;
   onEditAppointment: (appt: AppointmentRecord) => void;
   onDuplicateNextAppointment: (appt: AppointmentRecord) => void;
@@ -79,6 +80,7 @@ export function AppointmentsView({
   appointments,
   closedDates,
   loading,
+  lastSavedAppointmentSignal,
   onOpenNewAppointment,
   onEditAppointment,
   onDuplicateNextAppointment,
@@ -104,6 +106,19 @@ export function AppointmentsView({
   const [closeDateModalOpen, setCloseDateModalOpen] = useState(false);
   const [closeModalInitialDate, setCloseModalInitialDate] = useState(today);
   const [reopeningDateId, setReopeningDateId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lastSavedAppointmentSignal?.date) return;
+    const savedDate = lastSavedAppointmentSignal.date;
+    const savedMonth = savedDate.slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(savedMonth)) {
+      setSelectedMonth(savedMonth);
+      setFocusedDate(savedDate);
+      setSpecificDate(savedDate);
+      setStatusFilter('all');
+      setSearchText('');
+    }
+  }, [lastSavedAppointmentSignal?.seq, lastSavedAppointmentSignal?.date]);
 
   const closedDatesMap = useMemo(() => {
     const map = new Map<string, ClosedAppointmentDate>();

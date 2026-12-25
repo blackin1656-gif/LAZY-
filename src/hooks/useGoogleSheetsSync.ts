@@ -7,6 +7,8 @@ import {
   isGoogleSheetEditUrl,
   loadGoogleSheetsMeta,
   loadSyncTombstones,
+  mergeClinicStates,
+  mergeSyncTombstones,
   normalizeWebAppUrl,
   pruneTombstones,
   pullClinicFromAppsScript,
@@ -46,7 +48,7 @@ export interface GoogleSheetsSyncController {
   ) => void;
 }
 
-const PUSH_DEBOUNCE_MS = 1500;
+const PUSH_DEBOUNCE_MS = 750;
 const PULL_INTERVAL_MS = 6000;
 
 function collectAllRecordIds(state: LocalClinicState): Set<string> {
@@ -76,11 +78,14 @@ export function useGoogleSheetsSync(
 
   const tombstonesRef = useRef<SyncTombstones>(loadSyncTombstones());
   const inFlightRef = useRef(false);
+  const pendingPushRef = useRef(false);
+  const localMutationSeqRef = useRef(0);
   const lastSyncedFingerprintRef = useRef<string | null>(null);
   const lastObservedIdsRef = useRef<Set<string>>(collectAllRecordIds(clinicState));
   const lastRevisionRef = useRef<number | null>(linkedMeta?.lastRevision ?? null);
   const debounceTimerRef = useRef<number | null>(null);
-  const applyingRemoteRef = useRef(false);
+  const flushTimerRef = useRef<number | null>(null);
+  const lastRemoteAppliedStateRef = useRef<LocalClinicState | null>(null);
 
   const realtimeEnabled = Boolean(linkedMeta?.webAppUrl && linkedMeta?.realtimeEnabled);
   const isConnected = Boolean(linkedMeta?.webAppUrl);
@@ -114,16 +119,17 @@ export function useGoogleSheetsSync(
     return normalized;
   }, []);
 
-  // Automatically detect local deletions (including Undo/restore) so deletions sync across all devices
+  // Track genuine local edits/deletions (immune to React StrictMode & remote applies)
   useEffect(() => {
-    if (applyingRemoteRef.current) {
-      applyingRemoteRef.current = false;
+    if (clinicState === lastRemoteAppliedStateRef.current) {
       lastObservedIdsRef.current = collectAllRecordIds(clinicState);
       return;
     }
 
     const currentIds = collectAllRecordIds(clinicState);
     const prevIds = lastObservedIdsRef.current;
+
+    localMutationSeqRef.current += 1;
 
     if (linkedMetaRef.current?.webAppUrl) {
       let changed = false;
@@ -137,7 +143,7 @@ export function useGoogleSheetsSync(
         }
       }
       for (const curId of currentIds) {
-        if (!prevIds.has(curId) && curId in nextTombstones) {
+        if (curId in nextTombstones) {
           delete nextTombstones[curId];
           changed = true;
         }
@@ -151,34 +157,196 @@ export function useGoogleSheetsSync(
     lastObservedIdsRef.current = currentIds;
   }, [clinicState, persistTombstones]);
 
-  const applyMergedRemoteResult = useCallback(
+  /**
+   * Applies remote state safely. When `mergeWithLocal` is true (all background pulls & syncs),
+   * remote records are merged with the latest `stateRef.current` so any appointment/visit saved
+   * while a network request was in flight can NEVER be overwritten or lost.
+   * Returns `needsFollowUpPush: true` if merged state has local changes not yet in the sheet.
+   */
+  const applyRemoteResultSafely = useCallback(
     (
       remoteState: LocalClinicState,
       meta: GoogleSheetsLinkMeta,
-      tombstones: SyncTombstones,
+      remoteTombstones: SyncTombstones,
       revision: number,
-      notifyText?: string,
-    ) => {
-      const localFp = computeClinicFingerprint(stateRef.current);
+      options: {
+        mergeWithLocal: boolean;
+        notifyText?: string;
+      },
+    ): { needsFollowUpPush: boolean } => {
+      const currentLocal = stateRef.current;
+      const localFp = computeClinicFingerprint(currentLocal);
       const remoteFp = computeClinicFingerprint(remoteState);
+
+      const combinedTombstones = options.mergeWithLocal
+        ? mergeSyncTombstones(tombstonesRef.current, remoteTombstones)
+        : pruneTombstones(remoteTombstones);
+
+      const finalState: LocalClinicState = options.mergeWithLocal
+        ? mergeClinicStates(currentLocal, remoteState, combinedTombstones)
+        : {
+            ...remoteState,
+            importLogs: currentLocal.importLogs,
+          };
+
+      const finalFp = computeClinicFingerprint(finalState);
+      const needsFollowUpPush = options.mergeWithLocal && finalFp !== remoteFp;
 
       lastSyncedFingerprintRef.current = remoteFp;
       lastRevisionRef.current = revision;
-      persistTombstones(tombstones);
+      persistTombstones(combinedTombstones);
       persistMeta(meta);
 
-      if (remoteFp !== localFp) {
-        applyingRemoteRef.current = true;
-        onApplyRemoteState({
-          ...remoteState,
-          importLogs: stateRef.current.importLogs,
-        });
-        if (notifyText) {
-          onNotify(notifyText);
+      if (finalFp !== localFp) {
+        lastRemoteAppliedStateRef.current = finalState;
+        lastObservedIdsRef.current = collectAllRecordIds(finalState);
+        onApplyRemoteState(finalState);
+        if (options.notifyText) {
+          onNotify(options.notifyText);
+        }
+      }
+
+      return { needsFollowUpPush };
+    },
+    [onApplyRemoteState, onNotify, persistMeta, persistTombstones],
+  );
+
+  const pushMergeRef = useRef<(notifySuccess?: boolean) => Promise<void>>(async () => {});
+
+  const schedulePendingPushFlush = useCallback(() => {
+    if (!pendingPushRef.current) return;
+    if (!linkedMetaRef.current?.webAppUrl) {
+      pendingPushRef.current = false;
+      return;
+    }
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      if (pendingPushRef.current && !inFlightRef.current) {
+        void pushMergeRef.current(false);
+      }
+    }, 80);
+  }, []);
+
+  const pushMerge = useCallback(
+    async (notifySuccess = false) => {
+      const meta = linkedMetaRef.current;
+      if (!meta?.webAppUrl) return;
+      if (inFlightRef.current) {
+        pendingPushRef.current = true;
+        return;
+      }
+
+      pendingPushRef.current = false;
+      const seqAtStart = localMutationSeqRef.current;
+      inFlightRef.current = true;
+      setSyncPhase('syncing');
+      setLastError(null);
+      try {
+        const result = await syncClinicWithAppsScript(
+          meta.webAppUrl,
+          stateRef.current,
+          tombstonesRef.current,
+          'sync',
+          meta.realtimeEnabled,
+        );
+        const { needsFollowUpPush } = applyRemoteResultSafely(
+          result.state,
+          result.meta,
+          result.tombstones,
+          result.revision,
+          {
+            mergeWithLocal: true,
+            notifyText: notifySuccess ? undefined : 'ผสานข้อมูลล่าสุดจากเครื่องอื่นเรียบร้อยแล้ว',
+          },
+        );
+        if (needsFollowUpPush || localMutationSeqRef.current !== seqAtStart) {
+          pendingPushRef.current = true;
+        }
+        if (notifySuccess) {
+          onNotify('ซิงค์ข้อมูลล่าสุดกับ Google Sheet เรียบร้อยแล้ว');
+        }
+        setSyncPhase('idle');
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'ซิงค์ข้อมูลกับ Google Sheet ไม่สำเร็จ';
+        setSyncPhase('error');
+        setLastError(msg);
+      } finally {
+        inFlightRef.current = false;
+        if (pendingPushRef.current && linkedMetaRef.current?.realtimeEnabled) {
+          schedulePendingPushFlush();
         }
       }
     },
-    [onApplyRemoteState, onNotify, persistMeta, persistTombstones],
+    [applyRemoteResultSafely, onNotify, schedulePendingPushFlush],
+  );
+
+  pushMergeRef.current = pushMerge;
+
+  const pullLatest = useCallback(
+    async (notifyIfUpToDate = false) => {
+      const meta = linkedMetaRef.current;
+      if (!meta?.webAppUrl || inFlightRef.current) return;
+
+      const localFpBefore = computeClinicFingerprint(stateRef.current);
+      if (
+        pendingPushRef.current ||
+        (lastSyncedFingerprintRef.current && localFpBefore !== lastSyncedFingerprintRef.current)
+      ) {
+        await pushMerge(notifyIfUpToDate);
+        return;
+      }
+
+      const seqAtStart = localMutationSeqRef.current;
+      inFlightRef.current = true;
+      setSyncPhase('syncing');
+      try {
+        const result = await pullClinicFromAppsScript(
+          meta.webAppUrl,
+          stateRef.current.importLogs,
+          meta.realtimeEnabled,
+        );
+        const currentLocalFp = computeClinicFingerprint(stateRef.current);
+        const remoteFp = computeClinicFingerprint(result.state);
+        const mutatedDuringPull = localMutationSeqRef.current !== seqAtStart;
+
+        const { needsFollowUpPush } = applyRemoteResultSafely(
+          result.state,
+          result.meta,
+          result.tombstones,
+          result.revision,
+          {
+            mergeWithLocal: true,
+            notifyText:
+              !mutatedDuringPull && remoteFp !== currentLocalFp
+                ? 'อัปเดตข้อมูลล่าสุดจากเครื่องอื่นผ่าน Google Sheet แล้ว'
+                : undefined,
+          },
+        );
+
+        if (needsFollowUpPush || mutatedDuringPull) {
+          pendingPushRef.current = true;
+        } else if (remoteFp === currentLocalFp && notifyIfUpToDate) {
+          onNotify('ข้อมูลตรงกับ Google Sheet ล่าสุดแล้ว');
+        }
+
+        setSyncPhase('idle');
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'ไม่สามารถดึงข้อมูลล่าสุดจาก Google Sheet ได้';
+        setSyncPhase('error');
+        setLastError(msg);
+      } finally {
+        inFlightRef.current = false;
+        if (pendingPushRef.current && linkedMetaRef.current?.realtimeEnabled) {
+          schedulePendingPushFlush();
+        }
+      }
+    },
+    [applyRemoteResultSafely, onNotify, pushMerge, schedulePendingPushFlush],
   );
 
   const connectWebApp = useCallback(
@@ -189,6 +357,8 @@ export function useGoogleSheetsSync(
       const normalized = validateUrlOrSetError(rawUrl);
       if (!normalized) return null;
 
+      pendingPushRef.current = false;
+      const seqAtStart = localMutationSeqRef.current;
       inFlightRef.current = true;
       setSyncPhase('syncing');
       setLastError(null);
@@ -204,12 +374,16 @@ export function useGoogleSheetsSync(
                 true,
               );
 
-        applyMergedRemoteResult(
+        const { needsFollowUpPush } = applyRemoteResultSafely(
           result.state,
           result.meta,
           result.tombstones,
           result.revision,
+          { mergeWithLocal: mode !== 'pull_only' },
         );
+        if (mode !== 'pull_only' && (needsFollowUpPush || localMutationSeqRef.current !== seqAtStart)) {
+          pendingPushRef.current = true;
+        }
         setSyncPhase('idle');
         onNotify(
           `เชื่อมต่อซิงค์เรียลไทม์กับ "${result.meta.spreadsheetTitle || 'Google Sheet'}" เรียบร้อยแล้ว`,
@@ -225,9 +399,12 @@ export function useGoogleSheetsSync(
         return null;
       } finally {
         inFlightRef.current = false;
+        if (pendingPushRef.current && linkedMetaRef.current?.realtimeEnabled) {
+          schedulePendingPushFlush();
+        }
       }
     },
-    [applyMergedRemoteResult, onNotify, validateUrlOrSetError],
+    [applyRemoteResultSafely, onNotify, schedulePendingPushFlush, validateUrlOrSetError],
   );
 
   const disconnect = useCallback(() => {
@@ -235,6 +412,11 @@ export function useGoogleSheetsSync(
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    pendingPushRef.current = false;
     lastSyncedFingerprintRef.current = null;
     lastRevisionRef.current = null;
     persistTombstones({});
@@ -263,91 +445,6 @@ export function useGoogleSheetsSync(
     [onNotify, persistMeta],
   );
 
-  const pushMerge = useCallback(
-    async (notifySuccess = false) => {
-      const meta = linkedMetaRef.current;
-      if (!meta?.webAppUrl || inFlightRef.current) return;
-
-      inFlightRef.current = true;
-      setSyncPhase('syncing');
-      setLastError(null);
-      try {
-        const result = await syncClinicWithAppsScript(
-          meta.webAppUrl,
-          stateRef.current,
-          tombstonesRef.current,
-          'sync',
-          meta.realtimeEnabled,
-        );
-        applyMergedRemoteResult(
-          result.state,
-          result.meta,
-          result.tombstones,
-          result.revision,
-          notifySuccess ? undefined : 'ผสานข้อมูลล่าสุดจากเครื่องอื่นเรียบร้อยแล้ว',
-        );
-        if (notifySuccess) {
-          onNotify('ซิงค์ข้อมูลล่าสุดกับ Google Sheet เรียบร้อยแล้ว');
-        }
-        setSyncPhase('idle');
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'ซิงค์ข้อมูลกับ Google Sheet ไม่สำเร็จ';
-        setSyncPhase('error');
-        setLastError(msg);
-      } finally {
-        inFlightRef.current = false;
-      }
-    },
-    [applyMergedRemoteResult, onNotify],
-  );
-
-  const pullLatest = useCallback(
-    async (notifyIfUpToDate = false) => {
-      const meta = linkedMetaRef.current;
-      if (!meta?.webAppUrl || inFlightRef.current) return;
-
-      const localFp = computeClinicFingerprint(stateRef.current);
-      if (lastSyncedFingerprintRef.current && localFp !== lastSyncedFingerprintRef.current) {
-        // Local has pending changes — merge-sync so neither device overwrites the other
-        await pushMerge(notifyIfUpToDate);
-        return;
-      }
-
-      inFlightRef.current = true;
-      setSyncPhase('syncing');
-      try {
-        const result = await pullClinicFromAppsScript(
-          meta.webAppUrl,
-          stateRef.current.importLogs,
-          meta.realtimeEnabled,
-        );
-        const remoteFp = computeClinicFingerprint(result.state);
-        const changed = remoteFp !== localFp;
-
-        applyMergedRemoteResult(
-          result.state,
-          result.meta,
-          result.tombstones,
-          result.revision,
-          changed ? 'อัปเดตข้อมูลล่าสุดจากเครื่องอื่นผ่าน Google Sheet แล้ว' : undefined,
-        );
-        if (!changed && notifyIfUpToDate) {
-          onNotify('ข้อมูลตรงกับ Google Sheet ล่าสุดแล้ว');
-        }
-        setSyncPhase('idle');
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'ไม่สามารถดึงข้อมูลล่าสุดจาก Google Sheet ได้';
-        setSyncPhase('error');
-        setLastError(msg);
-      } finally {
-        inFlightRef.current = false;
-      }
-    },
-    [applyMergedRemoteResult, onNotify, pushMerge],
-  );
-
   const syncNow = useCallback(async () => {
     const meta = linkedMetaRef.current;
     if (!meta?.webAppUrl) return;
@@ -360,6 +457,7 @@ export function useGoogleSheetsSync(
       const normalized = validateUrlOrSetError(raw);
       if (!normalized) return null;
 
+      pendingPushRef.current = false;
       inFlightRef.current = true;
       setSyncPhase('syncing');
       setLastError(null);
@@ -371,7 +469,9 @@ export function useGoogleSheetsSync(
           'replace',
           linkedMetaRef.current?.realtimeEnabled ?? true,
         );
-        applyMergedRemoteResult(result.state, result.meta, {}, result.revision);
+        applyRemoteResultSafely(result.state, result.meta, {}, result.revision, {
+          mergeWithLocal: true,
+        });
         setSyncPhase('idle');
         onNotify('เขียนทับข้อมูลทั้งหมดลง Google Sheet เรียบร้อยแล้ว');
         return result.meta;
@@ -385,7 +485,7 @@ export function useGoogleSheetsSync(
         inFlightRef.current = false;
       }
     },
-    [applyMergedRemoteResult, onNotify, validateUrlOrSetError],
+    [applyRemoteResultSafely, onNotify, validateUrlOrSetError],
   );
 
   const fetchRemotePreview = useCallback(
@@ -429,18 +529,21 @@ export function useGoogleSheetsSync(
       meta: GoogleSheetsLinkMeta,
       tombstones: SyncTombstones = {},
     ) => {
-      const restoredFp = computeClinicFingerprint(restored);
+      const nextState: LocalClinicState = {
+        ...restored,
+        importLogs: stateRef.current.importLogs,
+      };
+      const restoredFp = computeClinicFingerprint(nextState);
+      pendingPushRef.current = false;
       lastSyncedFingerprintRef.current = restoredFp;
       lastRevisionRef.current = meta.lastRevision ?? null;
       persistTombstones(tombstones);
       persistMeta(meta);
-      applyingRemoteRef.current = true;
-      onApplyRemoteState({
-        ...restored,
-        importLogs: stateRef.current.importLogs,
-      });
+      lastRemoteAppliedStateRef.current = nextState;
+      lastObservedIdsRef.current = collectAllRecordIds(nextState);
+      onApplyRemoteState(nextState);
       onNotify(
-        `ดึงข้อมูลจาก Google Sheet สำเร็จ (${restored.visits.length} ผู้รับบริการ, ${restored.appointments.length} นัดหมาย)`,
+        `ดึงข้อมูลจาก Google Sheet สำเร็จ (${nextState.visits.length} ผู้รับบริการ, ${nextState.appointments.length} นัดหมาย)`,
       );
     },
     [onApplyRemoteState, onNotify, persistMeta, persistTombstones],
@@ -461,7 +564,7 @@ export function useGoogleSheetsSync(
       return;
     }
 
-    // Resume live multi-device sync immediately on reload if already connected
+    // Resume live multi-device sync safely on reload (merges with local, never overwrites unsynced data)
     const existing = linkedMetaRef.current;
     if (existing?.webAppUrl && existing.realtimeEnabled) {
       void pullLatest(false);
@@ -471,9 +574,12 @@ export function useGoogleSheetsSync(
   // Outbound debounced merge-push whenever local clinic state changes
   useEffect(() => {
     if (!realtimeEnabled || !linkedMeta?.webAppUrl) return;
+    if (clinicState === lastRemoteAppliedStateRef.current) return;
 
     const localFp = computeClinicFingerprint(clinicState);
     if (localFp === lastSyncedFingerprintRef.current) return;
+
+    pendingPushRef.current = true;
 
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
@@ -491,6 +597,18 @@ export function useGoogleSheetsSync(
       }
     };
   }, [clinicState, realtimeEnabled, linkedMeta?.webAppUrl, pushMerge]);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+      }
+    };
+  }, []);
 
   // Inbound periodic poll every 6s while visible + instant sync on tab focus
   useEffect(() => {

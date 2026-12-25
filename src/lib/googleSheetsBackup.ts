@@ -329,6 +329,42 @@ function toTimestamp(ms?: number): Timestamp {
   return Timestamp.fromMillis(Date.now());
 }
 
+/**
+ * Normalizes date strings returned from Google Sheets (e.g. "2026-12-24", "2026/12/24",
+ * "24/12/2026", "24/12/2569", "'2026-12-24", or ISO timestamps) back to YYYY-MM-DD (CE)
+ * so appointments and visits never vanish from calendar/date filters.
+ */
+export function normalizeSyncedISODate(raw: unknown): string {
+  const cleaned = String(raw ?? '').trim().replace(/^'+/, '');
+  if (!cleaned) return '';
+
+  // ISO date or ISO datetime: YYYY-MM-DD or YYYY/MM/DD (supports BE years >= 2400)
+  const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(cleaned);
+  if (ymd) {
+    let year = Number(ymd[1]);
+    const month = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    if (year >= 2400) year -= 543;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY (common in Thai locale Sheets, supports BE years >= 2400)
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(cleaned);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    let year = Number(dmy[3]);
+    if (year >= 2400) year -= 543;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  return cleaned;
+}
+
 export function hydrateClinicStateFromWire(
   wire: Partial<SyncWirePayload> | undefined,
   existingImportLogs: LocalClinicState['importLogs'] = [],
@@ -342,8 +378,8 @@ export function hydrateClinicStateFromWire(
           hn: String(v.hn ?? '').trim(),
           patientName: String(v.patientName ?? '').trim(),
           phone: String(v.phone ?? '').trim(),
-          visitDate: String(v.visitDate ?? '').trim(),
-          visitTime: String(v.visitTime ?? '').trim(),
+          visitDate: normalizeSyncedISODate(v.visitDate),
+          visitTime: String(v.visitTime ?? '').trim().replace(/^'+/, ''),
           coverageType: VALID_COVERAGE.has(v.coverageType) ? v.coverageType : 'UC',
           procedures: Array.isArray(v.procedures)
             ? v.procedures.map((p) => String(p).trim()).filter(Boolean)
@@ -369,8 +405,8 @@ export function hydrateClinicStateFromWire(
           hn: String(a.hn ?? '').trim(),
           patientName: String(a.patientName ?? '').trim(),
           phone: String(a.phone ?? '').trim(),
-          appointmentDate: String(a.appointmentDate ?? '').trim(),
-          appointmentTime: String(a.appointmentTime ?? '').trim(),
+          appointmentDate: normalizeSyncedISODate(a.appointmentDate),
+          appointmentTime: String(a.appointmentTime ?? '').trim().replace(/^'+/, ''),
           coverageType: VALID_COVERAGE.has(a.coverageType) ? a.coverageType : 'UC',
           procedures: Array.isArray(a.procedures)
             ? a.procedures.map((p) => String(p).trim()).filter(Boolean)
@@ -386,21 +422,22 @@ export function hydrateClinicStateFromWire(
 
   const closedDates: ClosedAppointmentDate[] = Array.isArray(wire?.closedDates)
     ? wire.closedDates
+        .map((c) => ({
+          raw: c,
+          date: c && typeof c === 'object' ? normalizeSyncedISODate(c.date) : '',
+        }))
         .filter(
-          (c): c is SyncWireClosedDate =>
-            Boolean(c && typeof c === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(String(c.date || '').trim())),
+          (item): item is { raw: SyncWireClosedDate; date: string } =>
+            Boolean(item.raw && typeof item.raw === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(item.date)),
         )
-        .map((c) => {
-          const date = String(c.date).trim();
-          return {
-            id: (c.id || '').trim() || buildLocalClosedDateDocId(date),
-            ownerId: LOCAL_OWNER_ID,
-            date,
-            reason: String(c.reason ?? '').trim(),
-            createdAt: toTimestamp(c.createdAtMs),
-            updatedAt: toTimestamp(c.updatedAtMs ?? c.createdAtMs),
-          };
-        })
+        .map(({ raw: c, date }) => ({
+          id: (c.id || '').trim() || buildLocalClosedDateDocId(date),
+          ownerId: LOCAL_OWNER_ID,
+          date,
+          reason: String(c.reason ?? '').trim(),
+          createdAt: toTimestamp(c.createdAtMs),
+          updatedAt: toTimestamp(c.updatedAtMs ?? c.createdAtMs),
+        }))
         .sort((a, b) => a.date.localeCompare(b.date))
     : [];
 
@@ -497,6 +534,137 @@ export function computeClinicFingerprint(state: LocalClinicState): string {
   };
 
   return JSON.stringify({ visits, appointments, closedDates, settings });
+}
+
+export function mergeSyncTombstones(a: SyncTombstones, b: SyncTombstones): SyncTombstones {
+  const merged: SyncTombstones = {};
+  for (const src of [a, b]) {
+    for (const [id, ts] of Object.entries(src)) {
+      if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+        merged[id] = Math.max(merged[id] ?? 0, ts);
+      }
+    }
+  }
+  return pruneTombstones(merged);
+}
+
+function mergeTimestampedCollection<
+  T extends { id: string; createdAt?: Timestamp; updatedAt?: Timestamp },
+>(remoteItems: T[], localItems: T[], tombstones: SyncTombstones): T[] {
+  const map = new Map<string, T>();
+  for (const item of remoteItems) {
+    if (!item?.id) continue;
+    map.set(item.id, item);
+  }
+  for (const item of localItems) {
+    if (!item?.id) continue;
+    const existing = map.get(item.id);
+    const localUpdated = item.updatedAt?.toMillis() ?? item.createdAt?.toMillis() ?? 0;
+    const remoteUpdated = existing?.updatedAt?.toMillis() ?? existing?.createdAt?.toMillis() ?? 0;
+    if (!existing || localUpdated >= remoteUpdated) {
+      map.set(item.id, item);
+    }
+  }
+
+  const merged: T[] = [];
+  for (const [id, item] of map.entries()) {
+    const deletedAt = tombstones[id] ?? 0;
+    const updatedAt = item.updatedAt?.toMillis() ?? item.createdAt?.toMillis() ?? 0;
+    if (deletedAt > 0 && deletedAt >= updatedAt) continue;
+    merged.push(item);
+  }
+  return merged;
+}
+
+/**
+ * Safely merges remote Google Sheet state with the latest local state on the client.
+ * Guarantees that newly created or edited local records (e.g. appointments created while
+ * a background GET/POST is in flight) are NEVER overwritten or wiped by a stale response.
+ */
+export function mergeClinicStates(
+  localState: LocalClinicState,
+  remoteState: LocalClinicState,
+  tombstones: SyncTombstones,
+): LocalClinicState {
+  const visits = mergeTimestampedCollection(
+    remoteState.visits,
+    localState.visits,
+    tombstones,
+  ).sort((a, b) =>
+    `${b.visitDate} ${b.visitTime}`.localeCompare(`${a.visitDate} ${a.visitTime}`),
+  );
+
+  const appointments = mergeTimestampedCollection(
+    remoteState.appointments,
+    localState.appointments,
+    tombstones,
+  ).sort((a, b) =>
+    `${a.appointmentDate} ${a.appointmentTime}`.localeCompare(
+      `${b.appointmentDate} ${b.appointmentTime}`,
+    ),
+  );
+
+  const closedDates = mergeTimestampedCollection(
+    remoteState.closedDates,
+    localState.closedDates,
+    tombstones,
+  ).sort((a, b) => a.date.localeCompare(b.date));
+
+  const localSettingsTs = localState.settings.updatedAt?.toMillis() ?? 0;
+  const remoteSettingsTs = remoteState.settings.updatedAt?.toMillis() ?? 0;
+  const newerSettings =
+    localSettingsTs >= remoteSettingsTs ? localState.settings : remoteState.settings;
+  const olderSettings =
+    localSettingsTs >= remoteSettingsTs ? remoteState.settings : localState.settings;
+
+  const practitioners = Array.from(
+    new Set(
+      [
+        newerSettings.defaultPractitioner,
+        ...(newerSettings.practitioners ?? []),
+        ...(olderSettings.practitioners ?? []),
+      ]
+        .map((p) => (p || '').trim())
+        .filter(Boolean),
+    ),
+  );
+
+  const departmentKeywords =
+    newerSettings.departmentKeywords?.length > 0
+      ? newerSettings.departmentKeywords
+      : olderSettings.departmentKeywords?.length > 0
+        ? olderSettings.departmentKeywords
+        : [...DEFAULT_HIS_KEYWORDS];
+
+  const mergedTs = Timestamp.fromMillis(Math.max(localSettingsTs, remoteSettingsTs, Date.now()));
+
+  return {
+    visits,
+    appointments,
+    closedDates,
+    importLogs: localState.importLogs,
+    settings: {
+      ownerId: LOCAL_OWNER_ID,
+      clinicName: newerSettings.clinicName || olderSettings.clinicName || DEFAULT_CLINIC_NAME,
+      defaultPractitioner:
+        newerSettings.defaultPractitioner ||
+        olderSettings.defaultPractitioner ||
+        DEFAULT_TTM_PRACTITIONER,
+      practitioners:
+        practitioners.length > 0
+          ? practitioners
+          : [newerSettings.defaultPractitioner || DEFAULT_TTM_PRACTITIONER],
+      departmentKeywords,
+      seededSampleData: Boolean(
+        localState.settings.seededSampleData ||
+          remoteState.settings.seededSampleData ||
+          visits.length > 0 ||
+          appointments.length > 0,
+      ),
+      createdAt: localState.settings.createdAt ?? remoteState.settings.createdAt ?? mergedTs,
+      updatedAt: mergedTs,
+    },
+  };
 }
 
 async function parseAppsScriptJson(res: Response): Promise<AppsScriptResponse> {
@@ -709,7 +877,7 @@ function safeJsonParse_(str, fallback) {
 }
 
 function num_(v, fallback) {
-  const n = Number(v);
+  const n = Number(String(v == null ? '' : v).replace(/,/g, '').trim());
   return isFinite(n) ? n : fallback;
 }
 
